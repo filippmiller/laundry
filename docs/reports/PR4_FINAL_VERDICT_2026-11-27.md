@@ -1,8 +1,57 @@
-# Финальное независимое ревью PR #4 — итоговый вердикт (2026-11-27 / обновлено 2026-11-28, Волна 9 / R3)
+# Финальное независимое ревью PR #4 — итоговый вердикт (2026-11-27 / обновлено 2026-11-29, Волна 9 / R3 — повторная сдача)
 
-## Актуальный канонический статус (Волна 9 / R3 — закрытие `LND-W9-R3-01…06`)
+## Актуальный канонический статус (Волна 9 / R3 — финальное закрытие остатков `LND-W9-R3-02`, `LND-W9-R3-03` и атрибуции `EV-01`/`EV-02`)
 
-> **Статус:** Этот блок заменяет (supersedes) предыдущий вердикт по `2447cc0` / `8118b7e` (CI `46086432899`, `46087373389`) и ранний вердикт по `4c5c201` (CI `45868444118`). Исторические разделы ниже сохранены для трассируемости и помечены как `SUPERSEDED`.
+> **Статус:** Этот блок заменяет (`SUPERSEDES`) предыдущий вердикт по `bf848ab` / `5d7179f` (CI `46134686555`, `46135526673`), а также более ранние вердикты по `2447cc0` / `8118b7e` и `4c5c201`. Исторические разделы ниже сохранены для трассируемости и помечены как `SUPERSEDED`.
+
+| Поле | Значение |
+|---|---|
+| **Репозиторий / PR / ветка** | `filippmiller/laundry` · [PR #4](https://github.com/filippmiller/laundry/pull/4) · `feat/audit-remediation-wave6` |
+| **База (`origin/main`)** | `668b201afbe623ace0aea71325aa3f09ef31da52` |
+| **База R3-коррекции (предыдущий tip)** | `bf848abc9eb3ea19c2da87ea7a34cdc6b10c8247` (tree `04ad6c7c8b9cfdb518676f13a8a0014c26b3717d`) |
+| **Коммит 8-файлового патча R3** | `1f98a4195a9b57d89970db03e055b3d30a434545` (tree `9e01d80c92665d66694cd0746e0775c21e18a4ae` === `PATCH_IDENTITY.appliedTree`; patch SHA-256 `78be22bd41706c9821eddf9534bfbdec391f798010a686c0503edc2498226242`) |
+| **Протестированный код-кандидат R3** | `55aecfd1cf342644a18bed1b8474cf11ba406292` (tree `f5c888a7b32ae17f598759b0b35752fcafa03753`; добавляет только 1-файловую правку тестового хелпера `readingPoint` в `scripts/verify-wave9-mounted.mjs` для исключения попадания в межкарточный зазор на шрифтах Linux CI без изменения продуктовых исходников) |
+| **CI run / attempt (код-кандидат `55aecfd`)** | [`46265767777`](https://github.com/filippmiller/laundry/actions/runs/46265767777), attempt `1` (`quality`: `success`, `smoke`: `success`, `CodeRabbit`: `skipped` — не засчитывается как ревью) |
+| **CI checkout / tree-equivalence** | `4598530a4b801aaa466339747bce1fa71e4feca4` (`refs/pull/4/merge`), `checkoutTree = f5c888a7b32ae17f598759b0b35752fcafa03753` **=== `55aecfd^{tree}`** |
+| **CI artifact** | `ci-verification-receipts-46265767777-1` (id `15311709921`, `56 021` байт, `sha256:9072ced3124ff498a15c4b960a560a4df8ae3fdb86a30ecebf657b2ede00ced9`) |
+| **Фактические прогоны CI (`46265767777`)** | Vitest PostgreSQL **90 файлов / 647 тестов PASS** · Smoke **11/11** · Wave 7 **12/12** (`skipped=0`) · Wave 8 API **7/7** (`skipped=0`) · Wave 8 UI **8/8** (`skipped=0`) · Mobile **16/16** (`0` `pageErrors`, `minRefOpenFrames=99`, `maxTailGap=0`, `maxMissedStreak=1`) · Wave 9 mounted **42/42** (`0` failed) |
+| **Локальные прогоны (Windows)** | `npm run lint` PASS · `npm run typecheck` PASS · `npm run web:build` PASS (29 файлов) · web-only Vitest **13 файлов / 148 тестов PASS** · `verify-wave9-mounted.mjs` **42/42 PASS** · репродукторы `controller-recheck` 9/9, `retry-load-direct` 2/2, `no-op-revert-direct` 2/2, `mounted-retry-load` PASS, `mounted-no-op-revert` PASS, `reading-point-controls` 2/2, `supplemental-late-panels` 6/6 · все 3 review-харнесса (`10/10 + 2/2 + 4/4`) |
+| **Независимое ревью (честная атрибуция)** | (1) Независимый OpenAI-ревьюер из пакета аудита (`INDEPENDENT_LOCAL_PATCH_REVIEW_FINAL.md`, scope: 6 продуктовых исходников + 16/16 controller cases): **APPROVE** (независимость ролей внутри OpenAI, не cross-family/EGM). (2) Свежий stateless Goldfish (`egm-codebase-details`, Gemini 4 Flash, conv `8d52baf1-9b2f-4a23-aceb-d9cb7bbd3a37`): `REQUEST_CHANGES` (1 P2 гипотеза по прямому `GET 200` после неудачного `markSent` + 2 P3; R3-03 PASS; scrollbar-остаток = неблокирующий edge case). (3) Свежий stateless Gate B ревьюер (**Gemini 4 Neon**, `egm-codebase-details`, conv `d645ac7a-5e56-4085-9534-c04e20cee844`): **APPROVE_WITH_NOTES** (0 P0/P1/P2; подтвердил, что поведение `GET 200` после `markSent` намеренное по `support-draft-autosave.ts:609` и `wave9-return-regressions.test.ts:433-471`; оформил диспозицию остатка `gate-b-codex-final-v3.md` по `App.tsx:342-401` как неблокирующий однокадровый fail-safe компромисс без правки кода). (4) Повторный cross-family запуск `codex exec` (`gpt-6.2-sol`) на новой дельте: **CANCELLED_BY_OWNER_QUOTA / NOT_RUN** (остановлен по явному указанию владельца из-за лимитов и заменён независимым Neon-субагентом). Исторический `gate-b-codex-final-v3.md` (`REQUEST_CHANGES`, source-only) сохранён без изменений. |
+
+### Пять контуров готовности
+
+| Контур | Статус | Основание |
+|---|---|---|
+| **CODE** | **READY_FOR_RECHECK / PASS** | Все шесть замечаний `LND-W9-R3-01…06`, включая доказанные остатки `R3-02A/B` и `R3-03`, закрыты на `55aecfd`; все 6 продуктовых исходников совпадают байт-в-байт с `PATCH_IDENTITY.json` |
+| **CI** | **VERIFIED_PASS_TREE_EQUIVALENT** | Run `46265767777` attempt `1`: `quality=success` (90 файлов / 647 тестов PostgreSQL), `smoke=success` (Wave 9 mounted **42/42**, Mobile **16/16**), `CodeRabbit=skipped` (не ревью), `checkoutTree === 55aecfd^{tree}` |
+| **REVIEW** | **APPROVE_WITH_NOTES (SCOPED) / CROSS-FAMILY NEW DELTA NOT_RUN (OWNER QUOTA)** | OpenAI source review (`APPROVE`, 6 product sources + 16/16 cases) + независимый Gemini 4 Neon Gate B (`APPROVE_WITH_NOTES`, 0 P0/P1/P2, диспозиция scrollbar-остатка оформлена). Новый `codex exec` на дельте отменён владельцем из-за лимитов (`CANCELLED_BY_OWNER_QUOTA`). |
+| **DEPLOY** | **NOT_VERIFIED** | DEPLOY-01/02 (образы API/worker, миграции/backup/restore/rollback в staging/prod, staging smoke) вне текущего мандата |
+| **LIVE** | **NOT_VERIFIED** | LIVE-01/02 (реальные SMS, платёжные и фискальные провайдеры, production rollout, owner tasks `lnd-9l7`, `lnd-5me`, `lnd-8ev`) вне текущего мандата |
+
+### Матрица закрытия `LND-W9-R3-01…06` (актуальная на `55aecfd`)
+
+| ID | Приоритет | Статус | Изменение, тест, доказательство и ревью-диспозиция |
+|---|---|---|---|
+| **LND-W9-R3-01** | P2 | **CLOSED (в проверенном объёме)** | Сохранено исправление `5d7179f` в `support-draft-autosave.ts`: чистый пустой `GET` снимает `dropDraftEpoch` и `failedCleanupEpoch`. Перепроверено на `55aecfd`: unit-тесты (148 web / 647 full CI), CI `W9-R3-01-MOUNTED`, `controller-recheck` (9/9). |
+| **LND-W9-R3-02** | P2 | **CLOSED (в проверенном объёме)** | `apps/web/src/workspaces/support-draft-autosave.ts` (`1f98a41`): введён ограниченный `failedManualDelete` (снимается при следующем `PUT` до `await`, защищает от ложного acknowledgement после ambiguous manual `DELETE`) и безопасный `acknowledgeUnchangedEdit` для подтверждённого no-op `A -> AB -> A`. Retry загрузки после failed manual clear + GET 502 остаётся строго read-only и показывает свежий черновик Tab B. Тесты: `test/web/wave9-return-regressions.test.ts` (148 web / 647 full CI), CI `W9-R3-02-MOUNTED` и `W9-R3-02-RETRY-LOAD`, локальные `mounted-retry-load` / `mounted-no-op-revert`, 3 review-харнесса (`10/10 + 2/2 + 4/4`). Ревью: OpenAI APPROVE + Neon APPROVE_WITH_NOTES. |
+| **LND-W9-R3-03** | P2 | **CLOSED (в проверенном объёме)** | `apps/web/src/App.tsx`, `Card.tsx`, `styles/components.css`, `ops-panels.tsx`, `partner-money-panels.tsx` (`1f98a41`) + `scripts/verify-wave9-mounted.mjs` (`55aecfd`): `.content-auto` переводится в `content-visibility: visible` строго во время `#workspace[data-scroll-restore-status="restoring"]` для существующего target и возвращается в `auto` после терминального состояния; типизированный `Card.layoutPending` выводит `data-layout-pending="true"` для `FiscalReceiptsPanel`, `FinanceDisputesPanel`, `StuckOrdersPanel`. Тесты: CI `W9-R3-03-READING-POINT`, `W9-R3-03-LATE-PANELS` (150/1100ms по всем 3 панелям), `W9-R3-03-FINANCE-DELAY`, `W9-R3-03-TIMEOUT-FALLBACK`; локальные `reading-point-controls` (2/2), `supplemental-late-panels` (6/6). Остаток `gate-b-codex-final-v3.md` (`App.tsx:342-401`, однокадровый `resizeFramePending` vs compositor scrollbar drag) получил согласованную диспозицию Goldfish Flash и Neon Gate B: неблокирующий однокадровый fail-safe компромисс, правка кода не требуется. |
+| **LND-W9-R3-04** | P2 | **CLOSED (в проверенном объёме)** | Сохранены pre-mount wheel, Space/Escape, Back/Forward, reload, NOOP, reduced motion. Перепроверено в CI `46265767777` (42/42 mounted). |
+| **LND-W9-R3-05** | P3 | **CLOSED (в проверенном объёме)** | Сохранены независимый `refTick`, пофазные счётчики, `tailGapRefFrames`, `maxMissedStreak`. Перепроверено в CI `46265767777`: `W9-R3-05-STALLED-METER` PASS, Mobile 16/16 (`minRefOpenFrames=99`, `maxTailGap=0`, `maxMissedStreak=1`). |
+| **LND-W9-R3-06** | P3 | **CLOSED (UTF-8 + обновлённое содержание + EV-01/EV-02)** | Исправлена атрибуция доказательств (`EV-01`, `EV-02`), обновлён канонический отчёт, описание PR #4 перезаписано из UTF-8 файла через `--body-file` с обратным чтением (`readback`), собран и верифицирован новый переносимый возвратный ZIP. |
+
+### Исправление атрибуции доказательств (`EV-01`, `EV-02`)
+
+- **EV-01 (локальный mounted receipt):** исторический файл `verify-wave9-mounted-local.json` из прошлой сдачи содержал `codeSha=2447cc0...` и `10/10` (недоказанная атрибуция к `5d7179f`). В новой сдаче он заменён свежим локальным receipt `42/42 PASS` на точном `55aecfd` (`f5c888a7...`) и подтверждён официальным CI receipt `42/42 PASS` из run `46265767777`.
+- **EV-02 (дайджесты исторических review):** исторические raw-файлы сохранены без переписывания; таблица атрибуции исправлена по реальным байтам:
+  - `gate-b-codex-review.md` (файл `5 828` байт, SHA-256 `09488c4b6f24df3b6c474fe5bdb04a18bbacd2f84dcc1f5e7df8f7d1a36f3b67`): в теле файла указан diff SHA-256 `51df3b6910fe41732cac8dd6be9aad8d1326f7b876717eaf91f6d2ee856bf06f` (прежняя сводка ошибочно указывала `6d4a4937...`).
+  - `gate-b-codex-round2.md` (файл `2 701` байт, SHA-256 `2d3bc4eeae5ea170bf44833dc247ce93253a9077370b81c1a2d9d20a5d8e2cf6`): raw-текст ссылается на diff против `2447cc0a98dac42ec8de480c9c2b94c8c53dc461` без встроенного дайджеста `2ca0487f...`.
+  - `gate-b-codex-final-v3.md` (файл `904` байта, SHA-256 `ff22485fd41c4f1a1e75235ada45a29d365a5760862a4c00aa67cfad9b80c7d2`): сохранён как исторический source-only `REQUEST_CHANGES`.
+
+---
+
+## Исторический архив — SUPERSEDED (Волна 9 / R3 — первая сдача `bf848ab` / `5d7179f` / CI `46134686555` и `46135526673`)
+
+> **Статус:** Заменён (`SUPERSEDED`) актуальным статусом выше после возвратного аудита от 2026-11-29, выявившего остатки `LND-W9-R3-02` (retry-load DELETE и no-op revert PUT), `LND-W9-R3-03` (`content-visibility:auto` reading-point и readiness 3 панелей) и замечания атрибуции `EV-01`/`EV-02`.
 
 | Поле | Значение |
 |---|---|
