@@ -74,6 +74,12 @@
     contain-intrinsic-size: auto var(--content-auto-size);
   }
 
+  /* A saved reading offset must be measured against real panel sizes. Once restoration
+     settles, offscreen panels use their measured intrinsic sizes and normal skipping. */
+  #workspace[data-scroll-restore-status="restoring"] .content-auto {
+    content-visibility: visible;
+  }
+
   /* A responsive grid of metric tiles.
      `minmax(min(170px, 100%), 1fr)` and not `minmax(170px, 1fr)`: a plain 170 px track is
      wider than the container at 200 % zoom on a phone, and the document then scrolls sideways

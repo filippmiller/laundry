@@ -103,7 +103,7 @@ type ThreadRecord = {
   saveQueued: boolean;
   /** The revision of the text in the reply box. Every keystroke raises it by one. */
   revision: number;
-  /** The revision most recently acknowledged by a confirmed server write (PUT/DELETE). */
+  /** The latest local revision confirmed to match the server, including an unchanged edit. */
   ackedRevision: number;
   /** Monotonic generation of openThread() loads for this thread. */
   loadEpoch: number;
@@ -119,6 +119,8 @@ type ThreadRecord = {
   ambiguousPut: boolean;
   /** The write that failed last, so it is not repeated in a loop. */
   failedAction: "put" | "delete" | null;
+  /** A failed manual clear is not permission to delete a newer draft returned by a later load. */
+  failedManualDelete: boolean;
 };
 
 const DEFAULT_DEBOUNCE_MS = 800;
@@ -220,6 +222,7 @@ export function createSupportDraftController(opts: {
       failedCleanupEpoch: 0,
       ambiguousPut: false,
       failedAction: null,
+      failedManualDelete: false,
     };
     records.set(threadId, record);
     return record;
@@ -241,6 +244,20 @@ export function createSupportDraftController(opts: {
     record.savedBody === "" &&
     !record.ambiguousPut;
 
+  const acknowledgeUnchangedEdit = (record: ThreadRecord) => {
+    if (
+      record.loadSettled && record.serverKnown && !record.saving && !record.ambiguousPut &&
+      !record.failedManualDelete &&
+      record.dropDraftEpoch === 0 && record.body.trim() === record.savedBody
+    ) {
+      // Editing A -> AB -> A needs no PUT when A is still the confirmed server state.
+      // Do not later replay that already-saved revision after an unrelated GET failure.
+      record.ackedRevision = record.revision;
+      record.edited = false;
+      record.failedManualDelete = false;
+    }
+  };
+
   /**
    * What the server would have to receive for the current text: a new draft, the removal of the
    * stored one, or nothing at all because the server already holds this text.
@@ -258,12 +275,14 @@ export function createSupportDraftController(opts: {
       // Non-empty text replaces whatever draft the server may hold.
       // - While a cleanup intent is active (`dropDraftEpoch !== 0`), still issue PUT so the
       //   server confirmation explicitly retires the cleanup generation.
-      // - When server state is uncertain (`!serverKnown` or `ambiguousPut`) for UNSAVED locally
+      // - When server state is uncertain (failed read, PUT, or manual DELETE) for UNSAVED locally
       //   edited text (`revision !== ackedRevision`), still issue PUT even if `trimmed === savedBody`
       //   (e.g. saved A -> failed PUT B that actually committed -> edited back to A -> failed reopen GET).
       //   Already-acknowledged text (`revision === ackedRevision`) must NOT re-PUT on a later failed reopen.
       const hasUnsavedEdit = record.edited && record.revision !== record.ackedRevision;
-      const uncertainEdited = hasUnsavedEdit && (!record.serverKnown || record.ambiguousPut);
+      const uncertainEdited = hasUnsavedEdit && (
+        !record.serverKnown || record.ambiguousPut || record.failedManualDelete
+      );
       if (trimmed === record.savedBody && record.dropDraftEpoch === 0 && !uncertainEdited) {
         return null;
       }
@@ -329,6 +348,7 @@ export function createSupportDraftController(opts: {
       // The server holds what the box holds: a pending timer would only repeat the same write.
       // Preserve an active save error instead of reverting to "loading" while an overlapping GET is in flight.
       clearTimer(record);
+      acknowledgeUnchangedEdit(record);
       record.status = record.errorScope === "save" && record.error ? "error" : computeStatus(record);
       emit();
       return;
@@ -381,6 +401,9 @@ export function createSupportDraftController(opts: {
     emit();
     try {
       if (action === "put") {
+        // This new write supersedes the earlier failed manual clear, even if its result is
+        // ambiguous. Temporary typing without a PUT must not retire the old marker.
+        record.failedManualDelete = false;
         await opts.api(`/support/threads/${record.threadId}/draft`, {
           method: "PUT",
           body: { body: trimmed },
@@ -421,6 +444,7 @@ export function createSupportDraftController(opts: {
       record.error = null;
       record.errorScope = null;
       record.failedAction = null;
+      record.failedManualDelete = false;
     } catch (err) {
       // The text stays unsaved on purpose: the operator sees that it is not on the server and
       // can send it again.
@@ -445,6 +469,10 @@ export function createSupportDraftController(opts: {
         // Record which cleanup epoch failed so typing/clearing later cannot silently replay a
         // failed DELETE after a failed reopen GET (LND-W9-R3-02).
         record.failedCleanupEpoch = startedDropEpoch;
+      } else if (action === "delete") {
+        // Keep this across load errors and temporary typing, which clear the UI's failedAction.
+        // A later read must not silently retry this failed manual deletion against a newer draft.
+        record.failedManualDelete = true;
       }
       emit();
       opts.onError?.(record.error);
@@ -575,6 +603,18 @@ export function createSupportDraftController(opts: {
       // Fresh GET with no overlapping or completed write: accept server state.
       record.serverKnown = true;
       record.savedBody = stored.trim();
+      if (record.failedManualDelete && record.dropDraftEpoch === 0 && record.body.trim() === "") {
+        // Reopening/retrying a load abandons the failed empty edit, not a newer nonempty local
+        // answer. Adopt the freshly read draft below instead of turning this read into DELETE.
+        // A direct save retry still uses performSave(), and explicit send/close cleanup stays armed.
+        record.edited = false;
+        record.failedManualDelete = false;
+        if (record.errorScope === "save" && record.failedAction === "delete") {
+          record.error = null;
+          record.errorScope = null;
+          record.failedAction = null;
+        }
+      }
       // If the server is confirmed empty and no ambiguous prior PUT could still commit,
       // any pending cleanup intent (including one registered while this GET was in flight)
       // is already satisfied and must be retired so a later failed GET never deletes a
@@ -617,6 +657,7 @@ export function createSupportDraftController(opts: {
       scheduleSave(record);
     } else {
       clearTimer(record);
+      acknowledgeUnchangedEdit(record);
     }
     record.status = computeStatus(record);
     emit();
@@ -646,7 +687,10 @@ export function createSupportDraftController(opts: {
     const action = pendingAction(record);
     record.status = computeStatus(record);
     if (action) scheduleSave(record);
-    else clearTimer(record);
+    else {
+      clearTimer(record);
+      acknowledgeUnchangedEdit(record);
+    }
     emit();
   };
 

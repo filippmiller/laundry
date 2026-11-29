@@ -721,6 +721,217 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     expect(calls).toEqual(["GET", "DELETE", "GET"]);
   });
 
+  it.each(["retry-load", "edit-clear-reopen"])("LND-W9-R3-02: %s after failed manual DELETE never deletes the newly loaded Tab B draft", async recovery => {
+    let getCount = 0;
+    let deleteCount = 0;
+    let serverDraft: string | null = "OLD DRAFT";
+    const calls: string[] = [];
+    const controller = createSupportDraftController({ api: async (_path, options) => {
+      const method = options?.method ?? "GET";
+      calls.push(method);
+      if (method === "GET") {
+        if (++getCount === 2) throw new Error("GET 502");
+        return serverDraft === null ? null : { body: serverDraft };
+      }
+      if (method === "DELETE") {
+        if (++deleteCount === 1) throw new Error("DELETE 500");
+        serverDraft = null;
+      }
+      return null;
+    } });
+    await controller.openThread("t-r3-02-read-retry");
+    controller.setBody("");
+    await vi.advanceTimersByTimeAsync(800);
+    expect(controller.getSnapshot().errorScope).toBe("save");
+    serverDraft = "NEW TAB B DRAFT";
+    await controller.openThread("t-r3-02-read-retry");
+    expect(controller.getSnapshot().errorScope).toBe("load");
+
+    if (recovery === "retry-load") {
+      await controller.retry();
+    } else {
+      // Typing clears the transient UI error, but does not renew the old failed deletion.
+      controller.setBody("temporary");
+      controller.setBody("");
+      await controller.openThread("t-r3-02-read-retry");
+    }
+    await vi.advanceTimersByTimeAsync(800);
+    await settle();
+
+    expect(calls).toEqual(["GET", "DELETE", "GET", "GET"]);
+    expect(deleteCount).toBe(1);
+    expect(serverDraft).toBe("NEW TAB B DRAFT");
+    expect(controller.getSnapshot().body).toBe("NEW TAB B DRAFT");
+    expect(controller.getSnapshot().status).toBe("saved");
+  });
+
+  it("LND-W9-R3-02: a direct save retry still repeats a failed manual DELETE", async () => {
+    let deleteCount = 0;
+    let serverDraft: string | null = "OLD DRAFT";
+    const controller = createSupportDraftController({ api: async (_path, options) => {
+      if (options?.method === "DELETE") {
+        if (++deleteCount === 1) throw new Error("DELETE 500");
+        serverDraft = null;
+        return null;
+      }
+      return serverDraft === null ? null : { body: serverDraft };
+    } });
+    await controller.openThread("t-r3-02-save-retry");
+    controller.setBody("");
+    await vi.advanceTimersByTimeAsync(800);
+    expect(controller.getSnapshot().errorScope).toBe("save");
+
+    await controller.retry();
+    await settle();
+    expect(deleteCount).toBe(2);
+    expect(serverDraft).toBeNull();
+    expect(controller.getSnapshot().status).toBe("clean");
+  });
+
+  it("LND-W9-R3-02: a new nonempty edit during load retry survives recovery from failed manual DELETE", async () => {
+    let getCount = 0;
+    let deleteCount = 0;
+    let serverDraft: string | null = "OLD DRAFT";
+    const recoveryGet = deferred<{ body: string }>();
+    const puts: string[] = [];
+    const controller = createSupportDraftController({ api: async (_path, options) => {
+      const method = options?.method ?? "GET";
+      if (method === "GET") {
+        getCount += 1;
+        if (getCount === 2) throw new Error("GET 502");
+        if (getCount === 3) return recoveryGet.promise;
+        return serverDraft === null ? null : { body: serverDraft };
+      }
+      if (method === "DELETE") {
+        if (++deleteCount === 1) throw new Error("DELETE 500");
+        serverDraft = null;
+      }
+      if (method === "PUT") {
+        serverDraft = String((options?.body as { body: string }).body);
+        puts.push(serverDraft);
+      }
+      return null;
+    } });
+    await controller.openThread("t-r3-02-new-local");
+    controller.setBody("");
+    await vi.advanceTimersByTimeAsync(800);
+    serverDraft = "NEW TAB B DRAFT";
+    await controller.openThread("t-r3-02-new-local");
+    const retrying = controller.retry();
+    controller.setBody("LATEST LOCAL ANSWER");
+    recoveryGet.resolve({ body: "NEW TAB B DRAFT" });
+    await retrying;
+    await vi.advanceTimersByTimeAsync(800);
+    await settle();
+
+    expect(deleteCount).toBe(1);
+    expect(puts).toEqual(["LATEST LOCAL ANSWER"]);
+    expect(serverDraft).toBe("LATEST LOCAL ANSWER");
+    expect(controller.getSnapshot().body).toBe("LATEST LOCAL ANSWER");
+    expect(controller.getSnapshot().status).toBe("saved");
+  });
+
+  it("LND-W9-R3-02: a new ambiguous PUT supersedes the old failed manual DELETE intent", async () => {
+    let deleteCount = 0;
+    let serverDraft: string | null = "OLD DRAFT";
+    const controller = createSupportDraftController({ api: async (_path, options) => {
+      if (options?.method === "PUT") {
+        serverDraft = String((options.body as { body: string }).body);
+        throw new Error("PUT committed, response lost");
+      }
+      if (options?.method === "DELETE") {
+        if (++deleteCount === 1) throw new Error("DELETE 500");
+        serverDraft = null;
+        return null;
+      }
+      return serverDraft === null ? null : { body: serverDraft };
+    } });
+    await controller.openThread("t-r3-02-new-write-owner");
+    controller.setBody("");
+    await vi.advanceTimersByTimeAsync(800);
+    controller.setBody("NEW LOCAL ANSWER");
+    await vi.advanceTimersByTimeAsync(800);
+    expect(serverDraft).toBe("NEW LOCAL ANSWER");
+    expect(controller.getSnapshot().errorScope).toBe("save");
+
+    controller.setBody("");
+    // A fresh GET before the delete debounce must not revive the old failed-clear marker.
+    await controller.openThread("t-r3-02-new-write-owner");
+    await vi.advanceTimersByTimeAsync(800);
+    await settle();
+    expect(deleteCount).toBe(2);
+    expect(serverDraft).toBeNull();
+    expect(controller.getSnapshot().body).toBe("");
+    expect(controller.getSnapshot().status).toBe("clean");
+  });
+
+  it.each([false, true])("LND-W9-R3-02: ambiguous manual DELETE cannot acknowledge restored text against stale cache (reopen before debounce: %s)", async reopenBeforeDebounce => {
+    let getCount = 0;
+    let serverDraft: string | null = "A";
+    const puts: string[] = [];
+    const controller = createSupportDraftController({ api: async (_path, options) => {
+      if (options?.method === "DELETE") {
+        serverDraft = null;
+        throw new Error("DELETE committed, response lost");
+      }
+      if (options?.method === "PUT") {
+        serverDraft = String((options.body as { body: string }).body);
+        puts.push(serverDraft);
+        return null;
+      }
+      if (++getCount === 2) throw new Error("GET 502");
+      return serverDraft === null ? null : { body: serverDraft };
+    } });
+    await controller.openThread("t-r3-02-ambiguous-manual-delete");
+    controller.setBody("");
+    await vi.advanceTimersByTimeAsync(800);
+    expect(serverDraft).toBeNull();
+    controller.setBody("AB");
+    controller.setBody("A");
+    if (!reopenBeforeDebounce) await vi.advanceTimersByTimeAsync(800);
+    await controller.openThread("t-r3-02-ambiguous-manual-delete");
+    await vi.advanceTimersByTimeAsync(800);
+    await settle();
+
+    expect(puts).toEqual(["A"]);
+    expect(serverDraft).toBe("A");
+    expect(controller.getSnapshot().body).toBe("A");
+  });
+
+  it.each(["loaded", "written"])("LND-W9-R3-02: reverting to %s confirmed text before debounce does not overwrite a later Tab B draft on failed reopen", async confirmedBy => {
+    let getCount = 0;
+    let serverDraft: string | null = confirmedBy === "loaded" ? "A" : null;
+    const calls: string[] = [];
+    const controller = createSupportDraftController({ api: async (_path, options) => {
+      const method = options?.method ?? "GET";
+      calls.push(method);
+      if (method === "GET") {
+        if (++getCount === 2) throw new Error("GET 502");
+        return serverDraft === null ? null : { body: serverDraft };
+      }
+      if (method === "PUT") serverDraft = String((options?.body as { body: string }).body);
+      return null;
+    } });
+    await controller.openThread("t-r3-02-unchanged");
+    if (confirmedBy === "written") {
+      controller.setBody("A");
+      await vi.advanceTimersByTimeAsync(800);
+    }
+    controller.setBody("AB");
+    controller.setBody("A");
+    await vi.advanceTimersByTimeAsync(800);
+    expect(controller.getSnapshot().status).toBe("saved");
+    const writesBeforeReopen = calls.filter(method => method !== "GET");
+
+    serverDraft = "NEW TAB B DRAFT";
+    await controller.openThread("t-r3-02-unchanged");
+    await vi.advanceTimersByTimeAsync(800);
+    await settle();
+    expect(calls.filter(method => method !== "GET")).toEqual(writesBeforeReopen);
+    expect(serverDraft).toBe("NEW TAB B DRAFT");
+    expect(controller.getSnapshot().errorScope).toBe("load");
+  });
+
   it("LND-W9-R3-02: reopen overlapping a failing DELETE still invalidates serverKnown", async () => {
     const del1 = deferred<null>();
     const get2 = deferred<{ body: string } | null>();

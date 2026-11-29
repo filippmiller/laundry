@@ -451,72 +451,91 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
       return summaries.join(", ");
     });
 
-    await runCheck("W9-R3-02-MOUNTED", "two-tab mounted failed DELETE + failed reopen GET + edit/clear preserves Tab B draft", async () => {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-      const a = await context.newPage();
-      const b = await context.newPage();
-      const pageErrors = [];
-      for (const p of [a, b]) p.on("pageerror", e => pageErrors.push(e.message));
-      const thread = { id: "thread-A", subject: "Audit test thread A", state: "open", createdAt: "2026-11-28T00:00:00Z" };
-      let serverDraft = "OLD SERVER DRAFT";
-      let aGets = 0;
-      let aDeletes = 0;
-      const respond = (route, data, status = 200) =>
-        route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
-      try {
-        for (const [tab, page] of [["A", a], ["B", b]]) {
-          await page.route("**/api/v1/**", async route => {
-            const req = route.request();
-            const pathname = new URL(req.url()).pathname;
-            const method = req.method();
-            const body = req.postData() ? req.postDataJSON() : null;
-            if (pathname === "/api/v1/support/threads") return respond(route, { items: [thread], totalCount: 1, nextCursor: null, hasMore: false });
-            if (pathname === "/api/v1/support/threads/thread-A") return respond(route, { thread, messages: [], hasEarlier: false, totalMessages: 0 });
-            if (pathname === "/api/v1/support/threads/thread-A/draft") {
-              if (method === "GET") {
-                if (tab === "A" && ++aGets > 1) return respond(route, { error: { code: "GET_502" } }, 502);
-                return respond(route, serverDraft === null ? null : { body: serverDraft });
-              }
-              if (method === "PUT") { serverDraft = body.body; return respond(route, null); }
-              if (method === "DELETE") {
-                if (tab === "A" && ++aDeletes === 1) return respond(route, { error: { code: "DELETE_500" } }, 500);
-                serverDraft = null;
-                return respond(route, null);
-              }
+    for (const retryLoad of [false, true]) {
+      await runCheck(
+        retryLoad ? "W9-R3-02-RETRY-LOAD" : "W9-R3-02-MOUNTED",
+        retryLoad
+          ? "two-tab failed manual DELETE + failed reopen + visible load retry preserves and displays Tab B draft without a write"
+          : "two-tab mounted failed DELETE + failed reopen GET + edit/clear preserves Tab B draft",
+        async () => {
+          const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+          const a = await context.newPage();
+          const b = await context.newPage();
+          const pageErrors = [];
+          for (const p of [a, b]) p.on("pageerror", e => pageErrors.push(e.message));
+          const thread = { id: "thread-A", subject: "Audit test thread A", state: "open", createdAt: "2026-11-28T00:00:00Z" };
+          let serverDraft = "OLD SERVER DRAFT";
+          let aGets = 0;
+          let aDeletes = 0;
+          let aPuts = 0;
+          const respond = (route, data, status = 200) =>
+            route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
+          try {
+            for (const [tab, page] of [["A", a], ["B", b]]) {
+              await page.route("**/api/v1/**", async route => {
+                const req = route.request();
+                const pathname = new URL(req.url()).pathname;
+                const method = req.method();
+                const body = req.postData() ? req.postDataJSON() : null;
+                if (pathname === "/api/v1/support/threads") return respond(route, { items: [thread], totalCount: 1, nextCursor: null, hasMore: false });
+                if (pathname === "/api/v1/support/threads/thread-A") return respond(route, { thread, messages: [], hasEarlier: false, totalMessages: 0 });
+                if (pathname === "/api/v1/support/threads/thread-A/draft") {
+                  if (method === "GET") {
+                    if (tab === "A") {
+                      aGets += 1;
+                      if (aGets === 2 || (!retryLoad && aGets > 2)) return respond(route, { error: { code: "GET_502" } }, 502);
+                    }
+                    return respond(route, serverDraft === null ? null : { body: serverDraft });
+                  }
+                  if (method === "PUT") { if (tab === "A") aPuts += 1; serverDraft = body.body; return respond(route, null); }
+                  if (method === "DELETE") {
+                    if (tab === "A" && ++aDeletes === 1) return respond(route, { error: { code: "DELETE_500" } }, 500);
+                    serverDraft = null;
+                    return respond(route, null);
+                  }
+                }
+                return respond(route, { items: [], totalCount: 0, hasMore: false, nextCursor: null });
+              });
             }
-            return respond(route, { items: [], totalCount: 0, hasMore: false, nextCursor: null });
-          });
-        }
-        await a.goto(`${server.origin}/?section=threads`);
-        await a.getByRole("button", { name: /Audit test thread A/ }).click();
-        const boxA = a.getByRole("textbox", { name: "Ответ клиенту" });
-        await until(async () => (await boxA.inputValue()) === "OLD SERVER DRAFT", "Tab A old draft");
-        await boxA.fill("");
-        await until(() => aDeletes === 1, "Tab A first failed DELETE");
-        await a.getByText("Не сохранено", { exact: true }).waitFor({ state: "visible" });
+            await a.goto(`${server.origin}/?section=threads`);
+            await a.getByRole("button", { name: /Audit test thread A/ }).click();
+            const boxA = a.getByRole("textbox", { name: "Ответ клиенту" });
+            await until(async () => (await boxA.inputValue()) === "OLD SERVER DRAFT", "Tab A old draft");
+            await boxA.fill("");
+            await until(() => aDeletes === 1, "Tab A first failed DELETE");
+            await a.getByText("Не сохранено", { exact: true }).waitFor({ state: "visible" });
 
-        await b.goto(`${server.origin}/?section=threads`);
-        await b.getByRole("button", { name: /Audit test thread A/ }).click();
-        const boxB = b.getByRole("textbox", { name: "Ответ клиенту" });
-        await until(async () => (await boxB.inputValue()) === "OLD SERVER DRAFT", "Tab B old draft");
-        const fresh = "NEW SAME-AUTHOR DRAFT FROM TAB B";
-        await boxB.fill(fresh);
-        await until(() => serverDraft === fresh, "Tab B PUT");
-        await b.getByText("Черновик сохранён", { exact: true }).waitFor({ state: "visible" });
+            await b.goto(`${server.origin}/?section=threads`);
+            await b.getByRole("button", { name: /Audit test thread A/ }).click();
+            const boxB = b.getByRole("textbox", { name: "Ответ клиенту" });
+            await until(async () => (await boxB.inputValue()) === "OLD SERVER DRAFT", "Tab B old draft");
+            const fresh = "NEW SAME-AUTHOR DRAFT FROM TAB B";
+            await boxB.fill(fresh);
+            await until(() => serverDraft === fresh, "Tab B PUT");
+            await b.getByText("Черновик сохранён", { exact: true }).waitFor({ state: "visible" });
 
-        await a.getByRole("button", { name: /Audit test thread A/ }).click();
-        await a.getByRole("button", { name: "Повторить загрузку черновика" }).waitFor({ state: "visible" });
-        await boxA.fill("temporary");
-        await boxA.fill("");
-        await a.waitForTimeout(1100);
-        assert.equal(aDeletes, 1, `expected exactly 1 DELETE, got ${aDeletes}`);
-        assert.equal(serverDraft, fresh, "Tab B fresh draft must not be deleted");
-        assert.deepEqual(pageErrors, []);
-        return `aDeletes=${aDeletes}, serverDraft preserved`;
-      } finally {
-        await context.close();
-      }
-    });
+            await a.getByRole("button", { name: /Audit test thread A/ }).click();
+            await a.getByRole("button", { name: "Повторить загрузку черновика" }).waitFor({ state: "visible" });
+            if (retryLoad) {
+              await a.getByRole("button", { name: "Повторить загрузку черновика" }).click();
+              await until(() => aGets === 3, "Tab A successful load retry");
+              await until(async () => (await boxA.inputValue()) === fresh, "Tab A displays current Tab B draft");
+            } else {
+              await boxA.fill("temporary");
+              await boxA.fill("");
+            }
+            await a.waitForTimeout(1100);
+            assert.equal(aDeletes, 1, `expected exactly 1 DELETE, got ${aDeletes}`);
+            assert.equal(serverDraft, fresh, "Tab B fresh draft must not be deleted");
+            if (retryLoad) assert.equal(aPuts, 0, "a load retry must not overwrite Tab B draft");
+            assert.deepEqual(pageErrors, []);
+            return `aDeletes=${aDeletes}, aPuts=${aPuts}, aGets=${aGets}, serverDraft preserved`;
+          } finally {
+            await context.close();
+          }
+        },
+      );
+    }
   } finally {
     await server.close();
   }
@@ -1208,10 +1227,12 @@ async function createMobileAppPage(
     onDispatchRequested = null,
     reducedMotion = "no-preference",
     extraInitScript = null,
+    viewport = { width: 375, height: 820 },
+    endpointDelaysMs = {},
   } = {},
 ) {
   const context = await browser.newContext({
-    viewport: { width: 375, height: 820 },
+    viewport,
     locale: "ru-RU",
     reducedMotion,
   });
@@ -1242,6 +1263,7 @@ async function createMobileAppPage(
     if (path === "/finance/analytics" && analyticsDelayMs > 0) {
       await sleep(analyticsDelayMs);
     }
+    if (endpointDelaysMs[path] > 0) await sleep(endpointDelaysMs[path]);
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -1253,7 +1275,7 @@ async function createMobileAppPage(
     const b = await locator.boundingBox();
     if (!b) throw new Error("Missing click target");
     const p = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
-    if (p.x < 0 || p.x > 375 || p.y < 0 || p.y > 820) {
+    if (p.x < 0 || p.x > viewport.width || p.y < 0 || p.y > viewport.height) {
       throw new Error(`Target outside viewport: ${JSON.stringify(p)}`);
     }
     const hit = await locator.evaluate((el, pt) => {
@@ -1270,7 +1292,16 @@ async function createMobileAppPage(
     await clickVisible(page.locator(".rail__item").filter({ hasText: title }));
   };
 
-  return { context, page, pageErrors, selectWorkspaceViaDrawer };
+  const selectWorkspace = async title => {
+    const toggle = page.getByRole("button", { name: "Открыть меню", exact: true });
+    if (await toggle.isVisible()) {
+      await clickVisible(toggle);
+      await page.waitForTimeout(350);
+    }
+    await clickVisible(page.locator(".rail__item").filter({ hasText: title }));
+  };
+
+  return { context, page, pageErrors, selectWorkspaceViaDrawer, selectWorkspace };
 }
 
 // ---------------------------------------------------------------------------
@@ -1465,6 +1496,109 @@ async function runMobileRestoreSuite(browser, appOrigin) {
     } finally {
       await s.context.close();
     }
+  });
+
+  const readingPoint = page => page.evaluate(() => {
+    const hit = document.elementFromPoint(Math.floor(window.innerWidth / 2), Math.floor(window.innerHeight / 2));
+    const section = hit?.closest("section, .panel, .card");
+    const labelledBy = section?.getAttribute("aria-labelledby");
+    const sectionLabel = labelledBy
+      ? labelledBy.split(" ").map(id => document.getElementById(id)?.textContent ?? "").join(" ")
+      : section?.querySelector("h2,h3,.card__title")?.textContent ?? "";
+    return {
+      y: window.scrollY,
+      text: hit?.textContent?.replace(/\s+/g, " ").trim().slice(0, 500) ?? "",
+      sectionLabel,
+      historyFinance: window.history.state?.scrollOffsets?.finance ?? null,
+      status: document.getElementById("workspace")?.getAttribute("data-scroll-restore-status") ?? null,
+      contentVisibility: document.querySelector(".content-auto")
+        ? window.getComputedStyle(document.querySelector(".content-auto")).contentVisibility : null,
+    };
+  });
+  const waitForFinanceLayout = page => until(
+    async () => page.evaluate(() => !document.querySelector('#workspace [data-layout-pending="true"]')),
+    "finance initial layout settled",
+    5000,
+  );
+  const assertSameReadingPoint = (actual, expected, label) => {
+    assert.ok(Math.abs(actual.y - expected.y) <= 2, `${label}: offset ${actual.y}, expected ${expected.y}`);
+    assert.ok(Math.abs((actual.historyFinance ?? -1) - expected.y) <= 2, `${label}: remembered offset changed`);
+    assert.equal(actual.sectionLabel, expected.sectionLabel, `${label}: wrong section`);
+    assert.equal(actual.text, expected.text, `${label}: original reading content was lost`);
+  };
+
+  await runCheck("W9-R3-03-READING-POINT", "native-wheel Finance3000 -> Dispatcher -> Finance preserves content and offset on desktop/mobile while restoring content-visibility:auto", async () => {
+    const outcomes = [];
+    for (const viewport of [{ width: 1200, height: 800 }, { width: 375, height: 820 }]) {
+      const s = await createMobileAppPage(browser, appOrigin, { dispatchDelayMs: 50, viewport });
+      try {
+        await s.page.goto(`${appOrigin}/#/finance`);
+        await s.page.getByRole("heading", { name: "Финансовый контур и сверка", exact: true }).waitFor();
+        await waitForFinanceLayout(s.page);
+        await s.page.waitForTimeout(450);
+        await s.page.mouse.move(Math.floor(viewport.width * 0.7), Math.floor(viewport.height * 0.6));
+        await s.page.mouse.wheel(0, 3000);
+        await until(async () => Math.abs(await s.page.evaluate(() => window.scrollY) - 3000) <= 2, "native wheel reaches Finance3000");
+        await s.page.waitForTimeout(300);
+        const initial = await readingPoint(s.page);
+        assert.ok(initial.text && initial.sectionLabel, "initial reading witness must be meaningful");
+
+        await s.selectWorkspace("Финансы");
+        await s.page.waitForTimeout(450);
+        assertSameReadingPoint(await readingPoint(s.page), initial, "active-workspace no-op");
+        await s.selectWorkspace("Диспетчерская");
+        await s.page.getByRole("heading", { name: "Диспетчерский пульт", exact: true }).waitFor();
+        await s.page.waitForTimeout(450);
+        await s.selectWorkspace("Финансы");
+        await s.page.getByRole("heading", { name: "Финансовый контур и сверка", exact: true }).waitFor();
+        await until(async () => (await readingPoint(s.page)).status === "restored", "finance reading-point restore completes", 5000);
+        await s.page.waitForTimeout(450);
+        const returned = await readingPoint(s.page);
+        assertSameReadingPoint(returned, initial, `${viewport.width}px return`);
+        assert.equal(returned.contentVisibility, "auto", "offscreen optimization must resume after restoration");
+        assert.deepEqual(s.pageErrors, []);
+        outcomes.push({ width: viewport.width, initial, returned });
+      } finally {
+        await s.context.close();
+      }
+    }
+    return JSON.stringify(outcomes);
+  });
+
+  await runCheck("W9-R3-03-LATE-PANELS", "identical Finance4000 reading survives fast/slow fiscal, dispute, and stuck-order panels", async () => {
+    const outcomes = [];
+    for (const endpoint of ["/finance/fiscal-receipts", "/finance/partner-disputes", "/ops/stuck-orders"]) {
+      for (const delay of [150, 1100]) {
+        const s = await createMobileAppPage(browser, appOrigin, { dispatchDelayMs: 50, endpointDelaysMs: { [endpoint]: delay } });
+        try {
+          await s.page.goto(`${appOrigin}/#/finance`);
+          await s.page.getByRole("heading", { name: "Финансовый контур и сверка", exact: true }).waitFor();
+          await waitForFinanceLayout(s.page);
+          await s.page.waitForTimeout(450);
+          await s.page.mouse.move(250, 500);
+          await s.page.mouse.wheel(0, 4000);
+          await until(async () => Math.abs(await s.page.evaluate(() => window.scrollY) - 4000) <= 2, "native wheel reaches Finance4000");
+          await s.page.waitForTimeout(300);
+          const initial = await readingPoint(s.page);
+          assert.ok(initial.text && initial.sectionLabel, "initial reading witness must be meaningful");
+          await s.selectWorkspace("Диспетчерская");
+          await s.page.getByRole("heading", { name: "Диспетчерский пульт", exact: true }).waitFor();
+          await s.page.waitForTimeout(450);
+          await s.selectWorkspace("Финансы");
+          await s.page.getByRole("heading", { name: "Финансовый контур и сверка", exact: true }).waitFor();
+          await waitForFinanceLayout(s.page);
+          await until(async () => (await readingPoint(s.page)).status === "restored", "late-panel restore completes", 5000);
+          await s.page.waitForTimeout(450);
+          const returned = await readingPoint(s.page);
+          assertSameReadingPoint(returned, initial, `${endpoint}/${delay}ms`);
+          assert.deepEqual(s.pageErrors, []);
+          outcomes.push({ endpoint, delay, initial, returned });
+        } finally {
+          await s.context.close();
+        }
+      }
+    }
+    return JSON.stringify(outcomes);
   });
 
   await runCheck("W9-R3-03-FINANCE-DELAY", "Finance900 -> Dispatcher1500 -> Finance with 150/1100/1800ms analytics delay preserves reading witness and offset", async () => {

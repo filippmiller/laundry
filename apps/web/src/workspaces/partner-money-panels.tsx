@@ -344,7 +344,7 @@ export function FinanceDisputesPanel({ notify }: { notify: NotifyFn }) {
   const shown = disputes.items?.length ?? 0;
 
   return (
-    <Card as="section">
+    <Card as="section" layoutPending={disputes.loading && disputes.items === null}>
       <CardHeader
         title="Споры по начислениям партнёров"
         subtitle="Оспоренная строка не выплачивается, пока спор не решён"

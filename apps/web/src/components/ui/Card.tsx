@@ -9,6 +9,8 @@ export type CardProps = {
   selected?: boolean;
   quiet?: boolean;
   flush?: boolean;
+  /** Initial content still affects the workspace's saved reading position. */
+  layoutPending?: boolean;
   as?: "div" | "section" | "article" | "li";
 };
 
@@ -19,10 +21,12 @@ export function Card({
   selected = false,
   quiet = false,
   flush = false,
+  layoutPending = false,
   as: Tag = "div",
 }: CardProps) {
   return (
     <Tag
+      data-layout-pending={layoutPending ? "true" : undefined}
       className={cx(
         "card",
         interactive && "card--interactive",

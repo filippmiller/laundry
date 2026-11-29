@@ -199,7 +199,7 @@ export function FiscalReceiptsPanel({
   }, [load, refreshToken]);
 
   return (
-    <Card as="section">
+    <Card as="section" layoutPending={loading && rows === null}>
       <CardHeader
         title="Фискальная регистрация"
         subtitle="Состояние регистрации счетов в демо-адаптере"
@@ -644,7 +644,7 @@ export function StuckOrdersPanel({
 
   return (
     <>
-      <Card as="section">
+      <Card as="section" layoutPending={loading && data === null}>
         <CardHeader
           title="Открытые эскалации"
           subtitle="Эскалации, которые ещё не закрыты — даже если заказ уже поехал"

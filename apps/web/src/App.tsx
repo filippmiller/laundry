@@ -431,6 +431,16 @@ function App() {
     const target = scrollOffsetsRef.current[activeWorkspace];
     const hasTarget = typeof target === "number" && Number.isFinite(target) && target > 0;
     const workspaceEl = document.getElementById("workspace");
+    // A numeric offset refers to the fully laid-out content the reader left. During a
+    // return visit, content-visibility:auto may otherwise replace an offscreen panel
+    // with its intrinsic placeholder and report the same offset in a different section.
+    // The matching CSS rule realizes these panels only while this restoration runs.
+    if (hasTarget && cancelledNavGenRef.current !== navGen) {
+      workspaceEl?.setAttribute("data-scroll-restore-status", "restoring");
+    } else {
+      // Do not realize offscreen panels on a first visit or a cancelled restore.
+      workspaceEl?.removeAttribute("data-scroll-restore-status");
+    }
 
     // Reset to top on the newly mounted target workspace so Back/Forward never carries over
     // the leaving workspace's non-zero scrollY as false user input.
