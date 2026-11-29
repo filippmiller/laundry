@@ -1498,23 +1498,38 @@ async function runMobileRestoreSuite(browser, appOrigin) {
     }
   });
 
-  const readingPoint = page => page.evaluate(() => {
-    const hit = document.elementFromPoint(Math.floor(window.innerWidth / 2), Math.floor(window.innerHeight / 2));
-    const section = hit?.closest("section, .panel, .card");
-    const labelledBy = section?.getAttribute("aria-labelledby");
-    const sectionLabel = labelledBy
-      ? labelledBy.split(" ").map(id => document.getElementById(id)?.textContent ?? "").join(" ")
-      : section?.querySelector("h2,h3,.card__title")?.textContent ?? "";
-    return {
-      y: window.scrollY,
-      text: hit?.textContent?.replace(/\s+/g, " ").trim().slice(0, 500) ?? "",
-      sectionLabel,
-      historyFinance: window.history.state?.scrollOffsets?.finance ?? null,
-      status: document.getElementById("workspace")?.getAttribute("data-scroll-restore-status") ?? null,
-      contentVisibility: document.querySelector(".content-auto")
-        ? window.getComputedStyle(document.querySelector(".content-auto")).contentVisibility : null,
+  const readingPoint = (page, probeOffsetY = null) => page.evaluate(requestedOffsetY => {
+    const cx = Math.floor(window.innerWidth / 2);
+    const cy = Math.floor(window.innerHeight / 2);
+    const readAt = offsetY => {
+      const hit = document.elementFromPoint(cx, cy + offsetY);
+      const section = hit?.closest("section, .panel, .card");
+      const labelledBy = section?.getAttribute("aria-labelledby");
+      const sectionLabel = labelledBy
+        ? labelledBy.split(" ").map(id => document.getElementById(id)?.textContent ?? "").join(" ")
+        : section?.querySelector("h2,h3,.card__title")?.textContent ?? "";
+      return {
+        probeOffsetY: offsetY,
+        y: window.scrollY,
+        text: hit?.textContent?.replace(/\s+/g, " ").trim().slice(0, 500) ?? "",
+        sectionLabel: sectionLabel.trim(),
+        historyFinance: window.history.state?.scrollOffsets?.finance ?? null,
+        status: document.getElementById("workspace")?.getAttribute("data-scroll-restore-status") ?? null,
+        contentVisibility: document.querySelector(".content-auto")
+          ? window.getComputedStyle(document.querySelector(".content-auto")).contentVisibility : null,
+      };
     };
-  });
+    if (typeof requestedOffsetY === "number") {
+      return readAt(requestedOffsetY);
+    }
+    for (const offsetY of [0, 24, -24, 48, -48, 72, -72]) {
+      const probe = readAt(offsetY);
+      if (probe.text && probe.sectionLabel) {
+        return probe;
+      }
+    }
+    return readAt(0);
+  }, probeOffsetY);
   const waitForFinanceLayout = page => until(
     async () => page.evaluate(() => !document.querySelector('#workspace [data-layout-pending="true"]')),
     "finance initial layout settled",
@@ -1545,15 +1560,15 @@ async function runMobileRestoreSuite(browser, appOrigin) {
 
         await s.selectWorkspace("Финансы");
         await s.page.waitForTimeout(450);
-        assertSameReadingPoint(await readingPoint(s.page), initial, "active-workspace no-op");
+        assertSameReadingPoint(await readingPoint(s.page, initial.probeOffsetY), initial, "active-workspace no-op");
         await s.selectWorkspace("Диспетчерская");
         await s.page.getByRole("heading", { name: "Диспетчерский пульт", exact: true }).waitFor();
         await s.page.waitForTimeout(450);
         await s.selectWorkspace("Финансы");
         await s.page.getByRole("heading", { name: "Финансовый контур и сверка", exact: true }).waitFor();
-        await until(async () => (await readingPoint(s.page)).status === "restored", "finance reading-point restore completes", 5000);
+        await until(async () => (await readingPoint(s.page, initial.probeOffsetY)).status === "restored", "finance reading-point restore completes", 5000);
         await s.page.waitForTimeout(450);
-        const returned = await readingPoint(s.page);
+        const returned = await readingPoint(s.page, initial.probeOffsetY);
         assertSameReadingPoint(returned, initial, `${viewport.width}px return`);
         assert.equal(returned.contentVisibility, "auto", "offscreen optimization must resume after restoration");
         assert.deepEqual(s.pageErrors, []);
@@ -1587,9 +1602,9 @@ async function runMobileRestoreSuite(browser, appOrigin) {
           await s.selectWorkspace("Финансы");
           await s.page.getByRole("heading", { name: "Финансовый контур и сверка", exact: true }).waitFor();
           await waitForFinanceLayout(s.page);
-          await until(async () => (await readingPoint(s.page)).status === "restored", "late-panel restore completes", 5000);
+          await until(async () => (await readingPoint(s.page, initial.probeOffsetY)).status === "restored", "late-panel restore completes", 5000);
           await s.page.waitForTimeout(450);
-          const returned = await readingPoint(s.page);
+          const returned = await readingPoint(s.page, initial.probeOffsetY);
           assertSameReadingPoint(returned, initial, `${endpoint}/${delay}ms`);
           assert.deepEqual(s.pageErrors, []);
           outcomes.push({ endpoint, delay, initial, returned });
