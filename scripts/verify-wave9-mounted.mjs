@@ -1596,15 +1596,13 @@ async function runMobileRestoreSuite(browser, appOrigin) {
       await s.page.mouse.wheel(0, 2000);
       await until(async () => Math.abs(await s.page.evaluate(() => window.scrollY) - 2000) <= 2, "wheel reaches Finance2000");
       await s.page.waitForTimeout(300);
-      // Leave Finance via Support so DispatcherWorkspace's lazy chunk stays uncached.
-      await s.selectWorkspace("Поддержка");
-      await s.page.waitForTimeout(350);
-      // Return to Finance so restoration enters "restoring" while analyticsDelayMs (2200ms) keeps layout pending.
-      await s.selectWorkspace("Финансы");
+      // Reload Finance so restoration enters "restoring" while analyticsDelayMs (2200ms) keeps layout pending
+      // and DispatcherWorkspace's lazy chunk stays uncached.
+      await s.page.reload();
       await until(
         async () => (await s.page.evaluate(() => document.getElementById("workspace")?.getAttribute("data-scroll-restore-status"))) === "restoring",
         "finance enters restoring state",
-        3000,
+        5000,
       );
       // Immediately switch to Dispatcher (lazy chunk delayed 1200ms) while still restoring.
       await s.selectWorkspace("Диспетчерская");
