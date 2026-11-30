@@ -1580,10 +1580,11 @@ async function runMobileRestoreSuite(browser, appOrigin) {
     return JSON.stringify(outcomes);
   });
 
-  await runCheck("W9-R3-03-RESTORING-CLEANUP", "switching workspace mid-restore clears data-scroll-restore-status=restoring so content-visibility:auto is not stuck", async () => {
+  await runCheck("W9-R3-03-RESTORING-CLEANUP", "switching to a lazy-loading workspace mid-restore clears data-scroll-restore-status=restoring before the next workspace mounts", async () => {
     const s = await createMobileAppPage(browser, appOrigin, {
       dispatchDelayMs: 50,
       analyticsDelayMs: 2200,
+      chunkDelayMs: 1200,
       viewport: { width: 1200, height: 800 },
     });
     try {
@@ -1595,9 +1596,9 @@ async function runMobileRestoreSuite(browser, appOrigin) {
       await s.page.mouse.wheel(0, 2000);
       await until(async () => Math.abs(await s.page.evaluate(() => window.scrollY) - 2000) <= 2, "wheel reaches Finance2000");
       await s.page.waitForTimeout(300);
-      await s.selectWorkspace("Диспетчерская");
-      await s.page.getByRole("heading", { name: "Диспетчерский пульт", exact: true }).waitFor();
-      await s.page.waitForTimeout(300);
+      // Leave Finance via Support so DispatcherWorkspace's lazy chunk stays uncached.
+      await s.selectWorkspace("Поддержка");
+      await s.page.waitForTimeout(350);
       // Return to Finance so restoration enters "restoring" while analyticsDelayMs (2200ms) keeps layout pending.
       await s.selectWorkspace("Финансы");
       await until(
@@ -1605,19 +1606,18 @@ async function runMobileRestoreSuite(browser, appOrigin) {
         "finance enters restoring state",
         3000,
       );
-      // Immediately switch away while still restoring (before analytics resolves).
+      // Immediately switch to Dispatcher (lazy chunk delayed 1200ms) while still restoring.
       await s.selectWorkspace("Диспетчерская");
-      await s.page.getByRole("heading", { name: "Диспетчерский пульт", exact: true }).waitFor();
-      await s.page.waitForTimeout(250);
-      const afterSwitch = await s.page.evaluate(() => ({
+      await s.page.waitForTimeout(200);
+      const beforeMount = await s.page.evaluate(() => ({
+        mounted: document.getElementById("workspace")?.getAttribute("data-mounted-workspace") ?? null,
         status: document.getElementById("workspace")?.getAttribute("data-scroll-restore-status") ?? null,
-        contentVisibility: document.querySelector(".content-auto")
-          ? window.getComputedStyle(document.querySelector(".content-auto")).contentVisibility
-          : null,
       }));
-      assert.notEqual(afterSwitch.status, "restoring", "data-scroll-restore-status must not stay stuck in restoring after workspace switch");
+      assert.notEqual(beforeMount.mounted, "dispatcher", "check must execute before DispatcherWorkspace mounts");
+      assert.equal(beforeMount.status, null, "cleanup must clear data-scroll-restore-status=restoring immediately on workspace switch");
+      await s.page.getByRole("heading", { name: "Диспетчерский пульт", exact: true }).waitFor();
       assert.deepEqual(s.pageErrors, []);
-      return JSON.stringify(afterSwitch);
+      return JSON.stringify(beforeMount);
     } finally {
       await s.context.close();
     }
