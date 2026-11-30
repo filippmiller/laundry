@@ -719,6 +719,9 @@ function App() {
       });
     }
     return () => {
+      if (!settled && workspaceEl?.getAttribute("data-scroll-restore-status") === "restoring") {
+        workspaceEl.removeAttribute("data-scroll-restore-status");
+      }
       settled = true;
       window.cancelAnimationFrame(resetClearFrame);
       window.cancelAnimationFrame(initialFrame);

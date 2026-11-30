@@ -703,6 +703,18 @@ export function createSupportDraftController(opts: {
       return;
     }
     clearTimer(record);
+    if (
+      !record.saving &&
+      !pendingAction(record, { explicitRetry: true }) &&
+      !record.serverKnown &&
+      record.failedManualDelete
+    ) {
+      // An overlapping openThread() invalidated serverKnown while a manual DELETE failed:
+      // re-sync server state safely (read-only) instead of stranding the UI in "dirty" or
+      // blindly deleting an unseen cross-tab draft.
+      await openThread(record.threadId);
+      return;
+    }
     await performSave(record, { explicitRetry: true });
   };
 

@@ -1127,6 +1127,60 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     expect(calls).toEqual(["GET", "PUT", "GET"]);
     expect(serverDraft).toBe("B from Tab B");
   });
+
+  it("LND-W9-R3-02-OVERLAP-RETRY: overlapping openThread during failing manual DELETE does not strand retry in dirty and preserves Tab B draft", async () => {
+    const deleteGate = deferred<null>();
+    const overlapGetGate = deferred<{ body: string } | null>();
+    let getCount = 0;
+    let deleteCount = 0;
+    let serverDraft: string | null = "OLD SERVER DRAFT";
+    const api: SupportDraftApiFn = async (_path, options) => {
+      const method = (options?.method ?? "GET").toUpperCase();
+      if (method === "GET") {
+        getCount += 1;
+        if (getCount === 1) return { body: serverDraft ?? "" };
+        if (getCount === 2) return overlapGetGate.promise;
+        return serverDraft ? { body: serverDraft } : null;
+      }
+      if (method === "DELETE") {
+        deleteCount += 1;
+        return deleteGate.promise;
+      }
+      return null;
+    };
+    const controller = createSupportDraftController({ api });
+    await controller.openThread("t-overlap-retry");
+    expect(controller.getSnapshot().body).toBe("OLD SERVER DRAFT");
+
+    // Operator clears the box -> manual DELETE starts.
+    controller.setBody("");
+    await vi.advanceTimersByTimeAsync(800);
+    expect(deleteCount).toBe(1);
+
+    // While manual DELETE is in flight, an overlapping openThread invalidates serverKnown.
+    const overlapPromise = controller.openThread("t-overlap-retry");
+    // Manual DELETE fails; overlapping GET rejects as stale.
+    deleteGate.reject(new Error("DELETE 500"));
+    await settle();
+    overlapGetGate.reject(new Error("GET 502"));
+    await overlapPromise;
+    await settle();
+
+    // Tab B saves a newer draft in the meantime.
+    serverDraft = "FRESH TAB B DRAFT";
+    expect(controller.getSnapshot().errorScope).toBe("save");
+
+    // Operator clicks retry: must NOT strand in "dirty" and must NOT blindly DELETE Tab B's draft.
+    await controller.retry();
+    await vi.advanceTimersByTimeAsync(800);
+    await settle();
+
+    expect(deleteCount).toBe(1);
+    expect(serverDraft).toBe("FRESH TAB B DRAFT");
+    expect(controller.getSnapshot().status).toBe("saved");
+    expect(controller.getSnapshot().body).toBe("FRESH TAB B DRAFT");
+    expect(controller.getSnapshot().error).toBeNull();
+  });
 });
 
 describe("LND-W9-RET-06: mobile layout verdict rejects broken drawer, hidden toggle, missing topbar, and transient drift", () => {

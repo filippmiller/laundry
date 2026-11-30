@@ -1580,6 +1580,49 @@ async function runMobileRestoreSuite(browser, appOrigin) {
     return JSON.stringify(outcomes);
   });
 
+  await runCheck("W9-R3-03-RESTORING-CLEANUP", "switching workspace mid-restore clears data-scroll-restore-status=restoring so content-visibility:auto is not stuck", async () => {
+    const s = await createMobileAppPage(browser, appOrigin, {
+      dispatchDelayMs: 50,
+      analyticsDelayMs: 2200,
+      viewport: { width: 1200, height: 800 },
+    });
+    try {
+      await s.page.goto(`${appOrigin}/#/finance`);
+      await s.page.getByRole("heading", { name: "Финансовый контур и сверка", exact: true }).waitFor();
+      await waitForFinanceLayout(s.page);
+      await s.page.waitForTimeout(350);
+      await s.page.mouse.move(800, 480);
+      await s.page.mouse.wheel(0, 2000);
+      await until(async () => Math.abs(await s.page.evaluate(() => window.scrollY) - 2000) <= 2, "wheel reaches Finance2000");
+      await s.page.waitForTimeout(300);
+      await s.selectWorkspace("Диспетчерская");
+      await s.page.getByRole("heading", { name: "Диспетчерский пульт", exact: true }).waitFor();
+      await s.page.waitForTimeout(300);
+      // Return to Finance so restoration enters "restoring" while analyticsDelayMs (2200ms) keeps layout pending.
+      await s.selectWorkspace("Финансы");
+      await until(
+        async () => (await s.page.evaluate(() => document.getElementById("workspace")?.getAttribute("data-scroll-restore-status"))) === "restoring",
+        "finance enters restoring state",
+        3000,
+      );
+      // Immediately switch away while still restoring (before analytics resolves).
+      await s.selectWorkspace("Диспетчерская");
+      await s.page.getByRole("heading", { name: "Диспетчерский пульт", exact: true }).waitFor();
+      await s.page.waitForTimeout(250);
+      const afterSwitch = await s.page.evaluate(() => ({
+        status: document.getElementById("workspace")?.getAttribute("data-scroll-restore-status") ?? null,
+        contentVisibility: document.querySelector(".content-auto")
+          ? window.getComputedStyle(document.querySelector(".content-auto")).contentVisibility
+          : null,
+      }));
+      assert.notEqual(afterSwitch.status, "restoring", "data-scroll-restore-status must not stay stuck in restoring after workspace switch");
+      assert.deepEqual(s.pageErrors, []);
+      return JSON.stringify(afterSwitch);
+    } finally {
+      await s.context.close();
+    }
+  });
+
   await runCheck("W9-R3-03-LATE-PANELS", "identical Finance4000 reading survives fast/slow fiscal, dispute, and stuck-order panels", async () => {
     const outcomes = [];
     for (const endpoint of ["/finance/fiscal-receipts", "/finance/partner-disputes", "/ops/stuck-orders"]) {
