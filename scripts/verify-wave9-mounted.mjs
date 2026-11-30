@@ -1610,7 +1610,7 @@ async function runMobileRestoreSuite(browser, appOrigin) {
       await s.selectWorkspace("Диспетчерская");
       await s.page.waitForTimeout(200);
       const beforeMount = await s.page.evaluate(() => ({
-        mounted: document.getElementById("workspace")?.getAttribute("data-mounted-workspace") ?? null,
+        mounted: document.querySelector("[data-mounted-workspace]")?.getAttribute("data-mounted-workspace") ?? null,
         status: document.getElementById("workspace")?.getAttribute("data-scroll-restore-status") ?? null,
       }));
       assert.notEqual(beforeMount.mounted, "dispatcher", "check must execute before DispatcherWorkspace mounts");
