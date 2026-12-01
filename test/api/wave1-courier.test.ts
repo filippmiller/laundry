@@ -85,8 +85,14 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 1 courier & delivery fixes
 
   it("syncScanEvents re-evaluates previously rejected scans instead of returning duplicate", async () => {
     const f = await seedFullOrder(db, { state: "pickup_assigned" });
-    // Close the active shift so the scan is initially rejected with NO_ACTIVE_SHIFT.
-    await db.update(courierShifts).set({ state: "completed" }).where(eq(courierShifts.id, f.shiftId));
+    // Close the active shift in the past so the current-time scan is outside its window and rejected with NO_ACTIVE_SHIFT.
+    const endedAt = new Date(Date.now() - 2 * 3600_000);
+    await db.update(courierShifts).set({
+      state: "completed",
+      startsAt: new Date(Date.now() - 4 * 3600_000),
+      endsAt: endedAt,
+      completedAt: endedAt,
+    }).where(eq(courierShifts.id, f.shiftId));
 
     const base: Omit<ScanEventInput, "payloadHash"> = {
       clientEventId: randomUUID(),

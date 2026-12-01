@@ -164,4 +164,41 @@ describe("the late-answer guard of the single-value panels", () => {
     // The token of the closed generation stays dead.
     expect(harness.generation.isCurrent(closed)).toBe(false);
   });
+
+  it("lnd-65zc: fresh reload supersedes an in-flight append (notifications/threads/earlier-messages)", () => {
+    const generation = createRequestGeneration();
+    const first = generation.beginFresh();
+    expect(generation.isCurrent(first)).toBe(true);
+
+    // User clicks "Load more" / "Load earlier messages"
+    const append = generation.beginAppend();
+    expect(generation.isCurrent(append)).toBe(true);
+
+    // Before append resolves, a fresh reload or thread switch happens.
+    const fresh = generation.beginFresh();
+    expect(generation.isCurrent(append)).toBe(false);
+    expect(generation.isCurrent(fresh)).toBe(true);
+  });
+
+  it("lnd-evpz: independent dual-queue generations allow concurrent appends without cancelling each other while fresh load invalidates both", () => {
+    const escalationsGen = createRequestGeneration();
+    const itemsGen = createRequestGeneration();
+
+    const escFresh = escalationsGen.beginFresh();
+    const itemFresh = itemsGen.beginFresh();
+    expect(escalationsGen.isCurrent(escFresh)).toBe(true);
+    expect(itemsGen.isCurrent(itemFresh)).toBe(true);
+
+    const escAppend = escalationsGen.beginAppend();
+    const itemAppend = itemsGen.beginAppend();
+    // Both appends remain live concurrently because each queue has its own generation.
+    expect(escalationsGen.isCurrent(escAppend)).toBe(true);
+    expect(itemsGen.isCurrent(itemAppend)).toBe(true);
+
+    // A full panel reload invalidates both queues' in-flight appends.
+    escalationsGen.beginFresh();
+    itemsGen.beginFresh();
+    expect(escalationsGen.isCurrent(escAppend)).toBe(false);
+    expect(itemsGen.isCurrent(itemAppend)).toBe(false);
+  });
 });

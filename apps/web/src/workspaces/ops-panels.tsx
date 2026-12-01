@@ -394,7 +394,13 @@ type OpenEscalationRow = {
 type StuckOrdersResponse = {
   thresholdMinutes: number;
   items: StuckOrderRow[];
+  itemsNextCursor?: string | null;
+  itemsHasMore?: boolean;
+  itemsTotalCount?: number;
   escalations: OpenEscalationRow[];
+  escalationsNextCursor?: string | null;
+  escalationsHasMore?: boolean;
+  escalationsTotalCount?: number;
 };
 
 /** How long the order has stood still, in words the dispatcher reads at a glance. */
@@ -440,6 +446,8 @@ export function StuckOrdersPanel({
 }) {
   const [data, setData] = useState<StuckOrdersResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMoreEscalations, setLoadingMoreEscalations] = useState(false);
+  const [loadingMoreItems, setLoadingMoreItems] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [escalatingId, setEscalatingId] = useState<string | null>(null);
@@ -447,32 +455,95 @@ export function StuckOrdersPanel({
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [resolution, setResolution] = useState("");
 
-  // The panel holds one current state of the server. A refresh can start while the previous one
-  // is still running, and the late answer of the older request must not replace the queues of
-  // the newer one. Every request therefore belongs to a generation.
-  const generationRef = useRef<RequestGeneration | null>(null);
-  if (generationRef.current === null) generationRef.current = createRequestGeneration();
-  const generation = generationRef.current;
+  // Each queue owns its own RequestGeneration so fresh reloads invalidate both queues and
+  // any in-flight "load more" appends, while independent appends on the two queues do not
+  // cancel each other.
+  const escalationsGenRef = useRef<RequestGeneration | null>(null);
+  if (escalationsGenRef.current === null) escalationsGenRef.current = createRequestGeneration();
+  const escalationsGen = escalationsGenRef.current;
+
+  const itemsGenRef = useRef<RequestGeneration | null>(null);
+  if (itemsGenRef.current === null) itemsGenRef.current = createRequestGeneration();
+  const itemsGen = itemsGenRef.current;
 
   const load = useCallback(async () => {
-    // A fresh load opens a new generation and closes every request that is still running.
-    const token = generation.beginFresh();
+    const escToken = escalationsGen.beginFresh();
+    const itemToken = itemsGen.beginFresh();
     setLoading(true);
+    setLoadingMoreEscalations(false);
+    setLoadingMoreItems(false);
     setError(null);
     try {
       const result = await api<StuckOrdersResponse>("/ops/stuck-orders?minutes=30");
-      // A late answer of an older request must not replace the current queues.
-      if (!generation.isCurrent(token)) return;
+      if (!escalationsGen.isCurrent(escToken) || !itemsGen.isCurrent(itemToken)) return;
       setData(result);
     } catch (err) {
-      // A stale error must not be shown and must not switch off the spinner of the running request.
-      if (!generation.isCurrent(token)) return;
+      if (!escalationsGen.isCurrent(escToken) || !itemsGen.isCurrent(itemToken)) return;
       setError(formatError(err));
     } finally {
-      // Only the request that owns the panel may switch the spinner off.
-      if (generation.isCurrent(token)) setLoading(false);
+      if (escalationsGen.isCurrent(escToken) && itemsGen.isCurrent(itemToken)) setLoading(false);
     }
-  }, [generation]);
+  }, [escalationsGen, itemsGen]);
+
+  const loadMoreEscalations = useCallback(async () => {
+    const cursor = data?.escalationsNextCursor;
+    if (!cursor || loadingMoreEscalations) return;
+    const token = escalationsGen.beginAppend();
+    setLoadingMoreEscalations(true);
+    try {
+      const result = await api<StuckOrdersResponse>(
+        `/ops/stuck-orders?minutes=30&escalationsCursor=${encodeURIComponent(cursor)}&itemsLimit=1`,
+      );
+      if (!escalationsGen.isCurrent(token)) return;
+      setData(prev => {
+        if (!prev) return result;
+        const seen = new Set(prev.escalations.map(row => row.id));
+        const merged = [...prev.escalations, ...result.escalations.filter(row => !seen.has(row.id))];
+        return {
+          ...prev,
+          escalations: merged,
+          escalationsNextCursor: result.escalationsNextCursor ?? null,
+          escalationsHasMore: Boolean(result.escalationsHasMore),
+          escalationsTotalCount: result.escalationsTotalCount ?? merged.length,
+        };
+      });
+    } catch (err) {
+      if (!escalationsGen.isCurrent(token)) return;
+      notify({ kind: "error", text: formatError(err) });
+    } finally {
+      if (escalationsGen.isCurrent(token)) setLoadingMoreEscalations(false);
+    }
+  }, [data?.escalationsNextCursor, escalationsGen, loadingMoreEscalations, notify]);
+
+  const loadMoreItems = useCallback(async () => {
+    const cursor = data?.itemsNextCursor;
+    if (!cursor || loadingMoreItems) return;
+    const token = itemsGen.beginAppend();
+    setLoadingMoreItems(true);
+    try {
+      const result = await api<StuckOrdersResponse>(
+        `/ops/stuck-orders?minutes=30&itemsCursor=${encodeURIComponent(cursor)}&escalationsLimit=1`,
+      );
+      if (!itemsGen.isCurrent(token)) return;
+      setData(prev => {
+        if (!prev) return result;
+        const seen = new Set(prev.items.map(row => row.orderId));
+        const merged = [...prev.items, ...result.items.filter(row => !seen.has(row.orderId))];
+        return {
+          ...prev,
+          items: merged,
+          itemsNextCursor: result.itemsNextCursor ?? null,
+          itemsHasMore: Boolean(result.itemsHasMore),
+          itemsTotalCount: result.itemsTotalCount ?? merged.length,
+        };
+      });
+    } catch (err) {
+      if (!itemsGen.isCurrent(token)) return;
+      notify({ kind: "error", text: formatError(err) });
+    } finally {
+      if (itemsGen.isCurrent(token)) setLoadingMoreItems(false);
+    }
+  }, [data?.itemsNextCursor, itemsGen, loadingMoreItems, notify]);
 
   useEffect(() => {
     void load();
@@ -650,8 +721,12 @@ export function StuckOrdersPanel({
           subtitle="Эскалации, которые ещё не закрыты — даже если заказ уже поехал"
           actions={
             data ? (
-              <Badge tone={escalations.length > 0 ? "warn" : "ok"}>
-                {escalations.length > 0 ? `Открытых: ${escalations.length}` : "Открытых нет"}
+              <Badge tone={(data.escalationsTotalCount ?? escalations.length) > 0 ? "warn" : "ok"}>
+                {(data.escalationsTotalCount ?? escalations.length) > 0
+                  ? (data.escalationsTotalCount ?? escalations.length) > escalations.length
+                    ? `Открытых: ${escalations.length} из ${data.escalationsTotalCount}`
+                    : `Открытых: ${escalations.length}`
+                  : "Открытых нет"}
               </Badge>
             ) : null
           }
@@ -683,6 +758,18 @@ export function StuckOrdersPanel({
               }
             />
           )}
+
+          {!loading && !error && data?.escalationsHasMore && data.escalationsNextCursor ? (
+            <div className="button-row">
+              <Button
+                variant="ghost"
+                disabled={loadingMoreEscalations || busy}
+                onClick={() => void loadMoreEscalations()}
+              >
+                {loadingMoreEscalations ? "Загружаем…" : "Показать ещё эскалации"}
+              </Button>
+            </div>
+          ) : null}
 
           {resolving && (
             <div className="panel-muted stack">
@@ -727,8 +814,12 @@ export function StuckOrdersPanel({
           subtitle={`Заказы без движения дольше ${data?.thresholdMinutes ?? 30} минут — с ответственным и причиной`}
           actions={
             data ? (
-              <Badge tone={rows.length > 0 ? "warn" : "ok"}>
-                {rows.length > 0 ? `Застряло: ${rows.length}` : "Застрявших нет"}
+              <Badge tone={(data.itemsTotalCount ?? rows.length) > 0 ? "warn" : "ok"}>
+                {(data.itemsTotalCount ?? rows.length) > 0
+                  ? (data.itemsTotalCount ?? rows.length) > rows.length
+                    ? `Застряло: ${rows.length} из ${data.itemsTotalCount}`
+                    : `Застряло: ${rows.length}`
+                  : "Застрявших нет"}
               </Badge>
             ) : null
           }
@@ -755,6 +846,18 @@ export function StuckOrdersPanel({
               }
             />
           )}
+
+          {!loading && !error && data?.itemsHasMore && data.itemsNextCursor ? (
+            <div className="button-row">
+              <Button
+                variant="ghost"
+                disabled={loadingMoreItems || busy}
+                onClick={() => void loadMoreItems()}
+              >
+                {loadingMoreItems ? "Загружаем…" : "Показать ещё заказы"}
+              </Button>
+            </div>
+          ) : null}
 
           {escalating && capabilities.canEscalate && (
             <div className="panel-muted stack">

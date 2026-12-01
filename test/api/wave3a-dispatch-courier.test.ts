@@ -39,7 +39,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 3A dispatch & courier scan
 
   it("promotes a rejected scan to accepted when shift opens and payloadHash/context match", async () => {
     const f = await seedFullOrder(db, { state: "pickup_assigned" });
-    await db.update(courierShifts).set({ state: "completed" }).where(eq(courierShifts.id, f.shiftId));
+    const endedAt = new Date(Date.now() - 2 * 3600_000);
+    await db.update(courierShifts).set({
+      state: "completed",
+      startsAt: new Date(Date.now() - 4 * 3600_000),
+      endsAt: endedAt,
+      completedAt: endedAt,
+    }).where(eq(courierShifts.id, f.shiftId));
 
     const event = buildEvent(f);
     const first = await syncScanEvents(db, f.courier, [event]);
@@ -60,7 +66,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 3A dispatch & courier scan
   it("rejects retry with HASH_MISMATCH when payloadHash, context, or scannedId is altered", async () => {
     const f = await seedFullOrder(db, { state: "pickup_assigned" });
     const other = await seedFullOrder(db, { state: "pickup_assigned" });
-    await db.update(courierShifts).set({ state: "completed" }).where(eq(courierShifts.id, f.shiftId));
+    const endedAt = new Date(Date.now() - 2 * 3600_000);
+    await db.update(courierShifts).set({
+      state: "completed",
+      startsAt: new Date(Date.now() - 4 * 3600_000),
+      endsAt: endedAt,
+      completedAt: endedAt,
+    }).where(eq(courierShifts.id, f.shiftId));
 
     const original = buildEvent(f);
     const initial = await syncScanEvents(db, f.courier, [original]);
