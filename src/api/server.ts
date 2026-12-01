@@ -1178,10 +1178,20 @@ export function buildApp(db: Db) {
     query: z.object({
       minutes: z.coerce.number().int().min(1).max(1440).optional(),
       escalated: z.enum(["true", "false"]).optional(),
+      limit: z.coerce.number().int().min(1).max(100).optional(),
+      itemsLimit: z.coerce.number().int().min(1).max(100).optional(),
+      itemsCursor: z.string().min(1).optional(),
+      escalationsLimit: z.coerce.number().int().min(1).max(100).optional(),
+      escalationsCursor: z.string().min(1).optional(),
     }),
     handler: ctx => listStuckOrders(db, ctx.principal, {
       minutes: ctx.query.minutes as number | undefined,
       onlyEscalated: ctx.query.escalated === "true",
+      limit: ctx.query.limit as number | undefined,
+      itemsLimit: ctx.query.itemsLimit as number | undefined,
+      itemsCursor: ctx.query.itemsCursor as string | undefined,
+      escalationsLimit: ctx.query.escalationsLimit as number | undefined,
+      escalationsCursor: ctx.query.escalationsCursor as string | undefined,
     }),
   });
   add({

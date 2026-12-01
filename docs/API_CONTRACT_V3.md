@@ -40,7 +40,7 @@ GET /partner/invoices; POST /partner/invoice-lines/:id/disputes.
 ## Dispatch/support/finance/admin
 GET /dispatch/dashboard; POST /dispatch/windows; POST /dispatch/routes; POST /dispatch/routes/:id/reassign.
 GET /claims; POST /claims/:id/assign; POST /claims/:id/decisions.
-GET /ops/stuck-orders?minutes=30 — two queues: `items` are the orders without movement, `escalations` are every open escalation of the tenant, reachable and closable even after its order moved on.
+GET /ops/stuck-orders?minutes=30&escalated=true|false&limit=50&itemsLimit=&itemsCursor=&escalationsLimit=&escalationsCursor= — two keyset-paginated queues (`limit` 1..100, default 50): `items` (+ `itemsNextCursor`, `itemsHasMore`, `itemsTotalCount`) are non-terminal orders without movement ordered longest-idle first, and `escalations` (+ `escalationsNextCursor`, `escalationsHasMore`, `escalationsTotalCount`) are every open escalation of the tenant ordered `(created_at DESC, id DESC)`, reachable and closable across pages even after their order moved on.
 POST /orders/:id/escalations — escalation with a reason; the author is the responsible person unless an assignee is named.
 POST /escalations/:id/resolve — close the escalation with a resolution.
 GET /finance/customer-reconciliation; GET /finance/partner-reconciliation.

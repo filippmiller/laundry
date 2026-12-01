@@ -1,10 +1,15 @@
-import { and, desc, eq, inArray, lt, max, notInArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.js";
 import { orderEscalations, orders, outboxEvents, partners, users } from "../db/schema.js";
 import { assertRole, type Principal, ROLE_GROUPS } from "../core/context.js";
+import { decodeKeysetCursor, encodeKeysetCursor, pgCursorTimestampSql } from "../core/cursor.js";
 import { AppError, errors } from "../core/errors.js";
 import { appendEvent } from "../core/events.js";
 import { hashRequest, withIdempotencyFlat } from "../core/idempotency.js";
+
+/** Default and maximum page size for ops stuck-orders and open-escalations queues (lnd-evpz). */
+export const DEFAULT_OPS_QUEUE_LIMIT = 50;
+export const MAX_OPS_QUEUE_LIMIT = 100;
 
 /**
  * The lifecycle states an order can no longer leave. A delivered, closed or cancelled order is
@@ -130,44 +135,173 @@ async function loadPeopleNames(db: Db | Tx, ids: Array<string | null>) {
  *   assigned the order leaves `items`, but the escalation stays open and still has to be closed
  *   explicitly. Keeping the two queues apart is what makes that closing path reachable.
  */
+export type ListStuckOrdersInput = {
+  minutes?: number;
+  onlyEscalated?: boolean;
+  limit?: number;
+  itemsLimit?: number;
+  itemsCursor?: string;
+  escalationsLimit?: number;
+  escalationsCursor?: string;
+};
+
 export async function listStuckOrders(
   db: Db,
   principal: Principal,
-  input: { minutes?: number; onlyEscalated?: boolean } = {},
+  input: ListStuckOrdersInput = {},
 ) {
   assertRole(principal, ...ROLE_GROUPS.dispatcher, ...ROLE_GROUPS.finance);
   const minutes = Math.min(Math.max(Math.trunc(input.minutes ?? DEFAULT_IDLE_MINUTES), 1), 24 * 60);
-  const cutoff = new Date(Date.now() - minutes * 60_000);
+  const clampLimit = (value?: number) =>
+    Math.min(Math.max(Math.trunc(value ?? DEFAULT_OPS_QUEUE_LIMIT), 1), MAX_OPS_QUEUE_LIMIT);
+  const sharedLimit = input.limit !== undefined ? clampLimit(input.limit) : DEFAULT_OPS_QUEUE_LIMIT;
+  const itemsLimit = input.itemsLimit !== undefined ? clampLimit(input.itemsLimit) : sharedLimit;
+  const escalationsLimit = input.escalationsLimit !== undefined ? clampLimit(input.escalationsLimit) : sharedLimit;
+  const decodedEscalationsCursor = input.escalationsCursor ? decodeKeysetCursor(input.escalationsCursor) : null;
+  const decodedItemsCursor = input.itemsCursor ? decodeKeysetCursor(input.itemsCursor) : null;
 
-  // Every open escalation of the tenant. The queue is read before the idle queue, because it
-  // must not depend on it: a terminal or freshly moved order keeps its escalation visible.
-  const openEscalations = await db.select({
-    id: orderEscalations.id,
-    orderId: orderEscalations.orderId,
-    reason: orderEscalations.reason,
-    assigneeId: orderEscalations.assigneeId,
-    escalatedBy: orderEscalations.escalatedBy,
-    createdAt: orderEscalations.createdAt,
-    publicNumber: orders.publicNumber,
-    lifecycleState: orders.lifecycleState,
-    customerName: users.displayName,
-    assignedPartnerId: orders.assignedPartnerId,
-    partnerName: partners.name,
-  }).from(orderEscalations)
-    .innerJoin(orders, eq(orders.id, orderEscalations.orderId))
-    .leftJoin(users, eq(users.id, orders.customerId))
-    .leftJoin(partners, eq(partners.id, orders.assignedPartnerId))
-    .where(and(
-      eq(orderEscalations.organizationId, principal.organizationId),
-      eq(orderEscalations.state, "open"),
-      eq(orders.organizationId, principal.organizationId),
-    ))
-    .orderBy(desc(orderEscalations.createdAt));
+  const now = Date.now();
+  const cutoff = new Date(now - minutes * 60_000);
 
-  const peopleNames = await loadPeopleNames(
-    db,
-    openEscalations.flatMap(row => [row.assigneeId, row.escalatedBy]),
+  // Queue 1: open escalations of the tenant, deterministically keyset-paginated by
+  // (created_at DESC, id DESC) so every open escalation remains reachable across pages (LND-R5-06).
+  const escalationsBaseWhere = and(
+    eq(orderEscalations.organizationId, principal.organizationId),
+    eq(orderEscalations.state, "open"),
+    eq(orders.organizationId, principal.organizationId),
   );
+  const escalationsWhere = decodedEscalationsCursor
+    ? and(
+      escalationsBaseWhere,
+      sql`(${orderEscalations.createdAt}, ${orderEscalations.id}) < (${decodedEscalationsCursor.ts}::timestamptz, ${decodedEscalationsCursor.id}::uuid)`,
+    )
+    : escalationsBaseWhere;
+
+  const [[escCountRow], openEscalationsRows] = await Promise.all([
+    db.select({ count: sql<number>`count(*)::int` })
+      .from(orderEscalations)
+      .innerJoin(orders, eq(orders.id, orderEscalations.orderId))
+      .where(escalationsBaseWhere),
+    db.select({
+      id: orderEscalations.id,
+      orderId: orderEscalations.orderId,
+      reason: orderEscalations.reason,
+      assigneeId: orderEscalations.assigneeId,
+      escalatedBy: orderEscalations.escalatedBy,
+      createdAt: orderEscalations.createdAt,
+      createdAtText: pgCursorTimestampSql(orderEscalations.createdAt),
+      publicNumber: orders.publicNumber,
+      lifecycleState: orders.lifecycleState,
+      customerName: users.displayName,
+      assignedPartnerId: orders.assignedPartnerId,
+      partnerName: partners.name,
+    }).from(orderEscalations)
+      .innerJoin(orders, eq(orders.id, orderEscalations.orderId))
+      .leftJoin(users, eq(users.id, orders.customerId))
+      .leftJoin(partners, eq(partners.id, orders.assignedPartnerId))
+      .where(escalationsWhere)
+      .orderBy(desc(orderEscalations.createdAt), desc(orderEscalations.id))
+      .limit(escalationsLimit + 1),
+  ]);
+
+  const escalationsTotalCount = escCountRow?.count ?? 0;
+  const escalationsHasMore = openEscalationsRows.length > escalationsLimit;
+  const openEscalations = escalationsHasMore
+    ? openEscalationsRows.slice(0, escalationsLimit)
+    : openEscalationsRows;
+  const lastEscalation = openEscalations[openEscalations.length - 1];
+  const escalationsNextCursor = escalationsHasMore && lastEscalation
+    ? encodeKeysetCursor(lastEscalation.createdAtText, lastEscalation.id)
+    : null;
+
+  // Queue 2: idle non-terminal orders, deterministically keyset-paginated by
+  // (last_activity ASC, orders.id ASC) — longest-idle orders first.
+  const lastActivitySql = sql<Date>`GREATEST(${orders.createdAt}, COALESCE((
+    SELECT MAX(${outboxEvents.createdAt})
+    FROM ${outboxEvents}
+    WHERE ${outboxEvents.aggregateType} = 'order'
+      AND ${outboxEvents.organizationId} = ${principal.organizationId}
+      AND ${outboxEvents.aggregateId} = ${orders.id}
+      AND ${outboxEvents.eventType} NOT IN (${sql.join(ESCALATION_EVENT_TYPES.map(t => sql`${t}`), sql`, `)})
+  ), ${orders.createdAt}))`;
+
+  const hasOpenEscalationSql = sql`EXISTS (
+    SELECT 1 FROM ${orderEscalations}
+    WHERE ${orderEscalations.organizationId} = ${principal.organizationId}
+      AND ${orderEscalations.orderId} = ${orders.id}
+      AND ${orderEscalations.state} = 'open'
+  )`;
+
+  const itemsBaseConditions = [
+    eq(orders.organizationId, principal.organizationId),
+    notInArray(orders.lifecycleState, [...TERMINAL_ORDER_STATES]),
+    lt(orders.createdAt, cutoff),
+    sql`${lastActivitySql} <= ${cutoff}`,
+  ];
+  if (input.onlyEscalated) {
+    itemsBaseConditions.push(hasOpenEscalationSql);
+  }
+  const itemsBaseWhere = and(...itemsBaseConditions);
+  const itemsWhere = decodedItemsCursor
+    ? and(
+      itemsBaseWhere,
+      sql`(${lastActivitySql}, ${orders.id}) > (${decodedItemsCursor.ts}::timestamptz, ${decodedItemsCursor.id}::uuid)`,
+    )
+    : itemsBaseWhere;
+
+  const [[itemsCountRow], itemRows] = await Promise.all([
+    db.select({ count: sql<number>`count(*)::int` })
+      .from(orders)
+      .where(itemsBaseWhere),
+    db.select({
+      id: orders.id,
+      publicNumber: orders.publicNumber,
+      lifecycleState: orders.lifecycleState,
+      createdAt: orders.createdAt,
+      lastActivityAt: lastActivitySql,
+      lastActivityText: sql<string>`to_char((${lastActivitySql}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+      customerName: users.displayName,
+      assignedPartnerId: orders.assignedPartnerId,
+      partnerName: partners.name,
+    }).from(orders)
+      .leftJoin(users, eq(users.id, orders.customerId))
+      .leftJoin(partners, eq(partners.id, orders.assignedPartnerId))
+      .where(itemsWhere)
+      .orderBy(asc(lastActivitySql), asc(orders.id))
+      .limit(itemsLimit + 1),
+  ]);
+
+  const itemsTotalCount = itemsCountRow?.count ?? 0;
+  const itemsHasMore = itemRows.length > itemsLimit;
+  const pagedItems = itemsHasMore ? itemRows.slice(0, itemsLimit) : itemRows;
+  const lastItem = pagedItems[pagedItems.length - 1];
+  const itemsNextCursor = itemsHasMore && lastItem
+    ? encodeKeysetCursor(lastItem.lastActivityText, lastItem.id)
+    : null;
+
+  // Load open escalations specifically for the returned page of idle orders so pagination of
+  // `escalations` never strips escalation metadata from `items`.
+  const pageOrderIds = pagedItems.map(row => row.id);
+  const itemEscalationRows = pageOrderIds.length
+    ? await db.select({
+      id: orderEscalations.id,
+      orderId: orderEscalations.orderId,
+      reason: orderEscalations.reason,
+      assigneeId: orderEscalations.assigneeId,
+      escalatedBy: orderEscalations.escalatedBy,
+      createdAt: orderEscalations.createdAt,
+    }).from(orderEscalations)
+      .where(and(
+        eq(orderEscalations.organizationId, principal.organizationId),
+        eq(orderEscalations.state, "open"),
+        inArray(orderEscalations.orderId, pageOrderIds),
+      ))
+    : [];
+
+  const peopleNames = await loadPeopleNames(db, [
+    ...openEscalations.flatMap(row => [row.assigneeId, row.escalatedBy]),
+    ...itemEscalationRows.flatMap(row => [row.assigneeId, row.escalatedBy]),
+  ]);
 
   const escalations: OpenEscalation[] = openEscalations.map(row => ({
     id: row.id,
@@ -185,62 +319,25 @@ export async function listStuckOrders(
     createdAt: (toDate(row.createdAt) ?? new Date(0)).toISOString(),
   }));
 
-  const candidates = await db.select({
-    id: orders.id,
-    publicNumber: orders.publicNumber,
-    lifecycleState: orders.lifecycleState,
-    createdAt: orders.createdAt,
-    customerName: users.displayName,
-    assignedPartnerId: orders.assignedPartnerId,
-    partnerName: partners.name,
-  }).from(orders)
-    .leftJoin(users, eq(users.id, orders.customerId))
-    .leftJoin(partners, eq(partners.id, orders.assignedPartnerId))
-    .where(and(
-      eq(orders.organizationId, principal.organizationId),
-      notInArray(orders.lifecycleState, [...TERMINAL_ORDER_STATES]),
-      // The creation of an order is activity too, so an order younger than the threshold
-      // cannot be stuck yet. The bound keeps the list from walking the whole order history.
-      lt(orders.createdAt, cutoff),
-    ))
-    .orderBy(desc(orders.createdAt));
+  const openEscalationByOrder = new Map<string, StuckOrderEscalation>(
+    itemEscalationRows.map(row => [
+      row.orderId,
+      {
+        id: row.id,
+        reason: row.reason,
+        assigneeId: row.assigneeId ?? null,
+        assigneeName: row.assigneeId ? peopleNames.get(row.assigneeId) ?? null : null,
+        escalatedBy: row.escalatedBy,
+        escalatedByName: peopleNames.get(row.escalatedBy) ?? null,
+        createdAt: (toDate(row.createdAt) ?? new Date(0)).toISOString(),
+      },
+    ]),
+  );
 
-  if (!candidates.length) return { thresholdMinutes: minutes, items: [] as StuckOrder[], escalations };
-
-  const orderIds = candidates.map(row => row.id);
-
-  const events = await db.select({ orderId: outboxEvents.aggregateId, at: max(outboxEvents.createdAt) })
-    .from(outboxEvents)
-    .where(and(
-      eq(outboxEvents.aggregateType, "order"),
-      eq(outboxEvents.organizationId, principal.organizationId),
-      inArray(outboxEvents.aggregateId, orderIds),
-      // An escalation is a report about the jam, not progress on the order. Counting it as
-      // activity would hide the very order the dispatcher escalated a minute ago.
-      notInArray(outboxEvents.eventType, [...ESCALATION_EVENT_TYPES]),
-    ))
-    .groupBy(outboxEvents.aggregateId);
-
-  const lastEventAt = new Map(events.map(event => [event.orderId, event.at]));
-  // Only the escalations of the listed orders belong to the idle queue; the rest of the open
-  // escalations travel in their own queue.
-  const openEscalation = new Map(escalations.map(escalation => [escalation.orderId, escalation]));
-  const now = Date.now();
-
-  const items: StuckOrder[] = [];
-  for (const candidate of candidates) {
-    const createdAt = toDate(candidate.createdAt) ?? new Date(0);
-    const lastEvent = toDate(lastEventAt.get(candidate.id) ?? null);
-    const lastActivity = lastEvent && lastEvent > createdAt ? lastEvent : createdAt;
-    const idleMinutes = Math.floor((now - lastActivity.getTime()) / 60_000);
-    // The threshold is checked on the activity, not on the age of the order, so a freshly
-    // moved order never appears in the list.
-    if (idleMinutes < minutes) continue;
-
-    const escalation = openEscalation.get(candidate.id) ?? null;
-    if (input.onlyEscalated && !escalation) continue;
-
-    items.push({
+  const items: StuckOrder[] = pagedItems.map(candidate => {
+    const lastActivity = toDate(candidate.lastActivityAt) ?? toDate(candidate.createdAt) ?? new Date(0);
+    const idleMinutes = Math.max(minutes, Math.floor((now - lastActivity.getTime()) / 60_000));
+    return {
       orderId: candidate.id,
       publicNumber: candidate.publicNumber,
       lifecycleState: candidate.lifecycleState,
@@ -249,23 +346,21 @@ export async function listStuckOrders(
       customerName: candidate.customerName?.trim() ? candidate.customerName : null,
       partnerId: candidate.assignedPartnerId ?? null,
       partnerName: candidate.partnerName ?? null,
-      escalation: escalation
-        ? {
-          id: escalation.id,
-          reason: escalation.reason,
-          assigneeId: escalation.assigneeId,
-          assigneeName: escalation.assigneeName,
-          escalatedBy: escalation.escalatedBy,
-          escalatedByName: escalation.escalatedByName,
-          createdAt: escalation.createdAt,
-        }
-        : null,
-    });
-  }
+      escalation: openEscalationByOrder.get(candidate.id) ?? null,
+    };
+  });
 
-  // The longest jam first: that is the order that needs a person now.
-  items.sort((left, right) => right.idleMinutes - left.idleMinutes);
-  return { thresholdMinutes: minutes, items, escalations };
+  return {
+    thresholdMinutes: minutes,
+    items,
+    itemsNextCursor,
+    itemsHasMore,
+    itemsTotalCount,
+    escalations,
+    escalationsNextCursor,
+    escalationsHasMore,
+    escalationsTotalCount,
+  };
 }
 
 /** Loads an order of the tenant or fails with 404 — a foreign order must stay invisible. */
