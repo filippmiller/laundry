@@ -19,6 +19,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { ApiError, DemoConfig, api, dt, money, newKey } from "../api";
+import { createRequestGeneration, type RequestGeneration } from "./request-generation";
 import type { Me } from "../types";
 import { GarmentIcon } from "../components/garment-icons";
 import { EvidenceUploader } from "../components/EvidenceUploader";
@@ -579,27 +580,44 @@ export function CourierWorkspace({
     }
   }, [actorScope, notify]);
 
+  const shiftGenRef = useRef<RequestGeneration | null>(null);
+  if (shiftGenRef.current === null) shiftGenRef.current = createRequestGeneration();
+  const shiftGen = shiftGenRef.current;
+
+  const routeGenRef = useRef<RequestGeneration | null>(null);
+  if (routeGenRef.current === null) routeGenRef.current = createRequestGeneration();
+  const routeGen = routeGenRef.current;
+
+  const reconGenRef = useRef<RequestGeneration | null>(null);
+  if (reconGenRef.current === null) reconGenRef.current = createRequestGeneration();
+  const reconGen = reconGenRef.current;
+
   const loadShift = useCallback(async () => {
+    const token = shiftGen.beginFresh();
     setShiftLoading(true);
     try {
       const res = await api<unknown>("/courier/shifts/current");
+      if (!shiftGen.isCurrent(token)) return;
       const parsed = normalizeShift(res);
       setShift(parsed && parsed.state !== "completed" && parsed.state !== "closed" ? parsed : null);
     } catch (err) {
+      if (!shiftGen.isCurrent(token)) return;
       if (err instanceof ApiError && (err.status === 404 || err.code === "NOT_FOUND")) {
         setShift(null);
       } else {
         notify({ kind: "error", text: formatError(err) });
       }
     } finally {
-      setShiftLoading(false);
+      if (shiftGen.isCurrent(token)) setShiftLoading(false);
     }
-  }, [notify]);
+  }, [shiftGen, notify]);
 
   const loadRoute = useCallback(async () => {
+    const token = routeGen.beginFresh();
     setRouteLoading(true);
     try {
       const res = await api<unknown>("/courier/routes/current");
+      if (!routeGen.isCurrent(token)) return;
       const nextStops = normalizeStops(res);
       setStops(nextStops);
       setSelectedStopId(prev => {
@@ -608,15 +626,16 @@ export function CourierWorkspace({
         return firstActive?.stopId ?? nextStops[0]?.stopId ?? "";
       });
     } catch (err) {
+      if (!routeGen.isCurrent(token)) return;
       if (err instanceof ApiError && (err.status === 404 || err.code === "NOT_FOUND")) {
         setStops([]);
       } else {
         notify({ kind: "error", text: formatError(err) });
       }
     } finally {
-      setRouteLoading(false);
+      if (routeGen.isCurrent(token)) setRouteLoading(false);
     }
-  }, [notify]);
+  }, [routeGen, notify]);
 
   useEffect(() => {
     let cancelled = false;
@@ -949,6 +968,7 @@ export function CourierWorkspace({
   );
 
   const handleOpenShift = async () => {
+    shiftGen.invalidate();
     setShiftLoading(true);
     try {
       const res = await api<unknown>("/courier/shifts", {
@@ -970,6 +990,8 @@ export function CourierWorkspace({
 
   const handleCompleteShift = async () => {
     if (!shift) return;
+    shiftGen.invalidate();
+    reconGen.invalidate();
     setShiftLoading(true);
     try {
       const res = await api<Record<string, unknown>>(`/courier/shifts/${shift.shiftId}/complete`, {
@@ -1019,20 +1041,23 @@ export function CourierWorkspace({
    * the courier has to be able to re-read it after the fact.
    */
   const loadShiftReconciliation = async (shiftId: string) => {
+    const token = reconGen.beginFresh();
     setShiftLoading(true);
     setShiftReconciliationError(null);
     try {
       const res = await api<ShiftReconciliationDetail>(
         `/courier/shifts/${encodeURIComponent(shiftId)}/reconciliation`,
       );
+      if (!reconGen.isCurrent(token)) return;
       setShiftReconciliationDetail(res);
     } catch (err) {
+      if (!reconGen.isCurrent(token)) return;
       setShiftReconciliationDetail(null);
       const message = formatError(err);
       setShiftReconciliationError(message);
       notify({ kind: "error", text: message });
     } finally {
-      setShiftLoading(false);
+      if (reconGen.isCurrent(token)) setShiftLoading(false);
     }
   };
 

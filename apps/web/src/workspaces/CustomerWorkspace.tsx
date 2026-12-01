@@ -24,6 +24,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { ApiError, api, dt, money, newKey } from "../api";
+import { createRequestGeneration, type RequestGeneration } from "./request-generation";
 import { DocumentPrintModal, type DocumentKind } from "../components/DocumentPrintModal";
 import { EvidenceUploader } from "../components/EvidenceUploader";
 import { useUrlState } from "../hooks/useUrlState";
@@ -438,31 +439,45 @@ export function CustomerWorkspace({ demo, notify }: { demo: DemoConfig | null; n
   const [notificationsLoadingMore, setNotificationsLoadingMore] = useState(false);
   const [notificationsError, setNotificationsError] = useState<string | null>(null);
 
+  const notificationsGenRef = useRef<RequestGeneration | null>(null);
+  if (notificationsGenRef.current === null) notificationsGenRef.current = createRequestGeneration();
+  const notificationsGen = notificationsGenRef.current;
+
+  const repeatGenRef = useRef<RequestGeneration | null>(null);
+  if (repeatGenRef.current === null) repeatGenRef.current = createRequestGeneration();
+  const repeatGen = repeatGenRef.current;
+
   const loadNotifications = useCallback(async () => {
+    const token = notificationsGen.beginFresh();
     setNotificationsLoading(true);
+    setNotificationsLoadingMore(false);
     try {
       const page = await fetchNotificationsPage(null);
+      if (!notificationsGen.isCurrent(token)) return;
       setNotifications(page.items);
       setTotalUnread(page.totalUnread);
       setNextNotificationsCursor(page.nextCursor);
       setHasMoreNotifications(page.hasMore);
       setNotificationsError(null);
     } catch (err) {
+      if (!notificationsGen.isCurrent(token)) return;
       setNotifications([]);
       setTotalUnread(0);
       setNextNotificationsCursor(null);
       setHasMoreNotifications(false);
       setNotificationsError(errorText(err));
     } finally {
-      setNotificationsLoading(false);
+      if (notificationsGen.isCurrent(token)) setNotificationsLoading(false);
     }
-  }, []);
+  }, [notificationsGen]);
 
   const loadMoreNotifications = useCallback(async () => {
-    if (!nextNotificationsCursor) return;
+    if (!nextNotificationsCursor || notificationsLoadingMore) return;
+    const token = notificationsGen.beginAppend();
     setNotificationsLoadingMore(true);
     try {
       const page = await fetchNotificationsPage(nextNotificationsCursor);
+      if (!notificationsGen.isCurrent(token)) return;
       setNotifications((prev) => {
         const base = prev ?? [];
         const seen = new Set(base.map((item) => item.id));
@@ -474,11 +489,12 @@ export function CustomerWorkspace({ demo, notify }: { demo: DemoConfig | null; n
       setHasMoreNotifications(page.hasMore);
       setNotificationsError(null);
     } catch (err) {
+      if (!notificationsGen.isCurrent(token)) return;
       notify({ kind: "error", text: errorText(err) });
     } finally {
-      setNotificationsLoadingMore(false);
+      if (notificationsGen.isCurrent(token)) setNotificationsLoadingMore(false);
     }
-  }, [nextNotificationsCursor, notify]);
+  }, [nextNotificationsCursor, notificationsGen, notificationsLoadingMore, notify]);
 
   useEffect(() => {
     void loadNotifications();
@@ -490,12 +506,15 @@ export function CustomerWorkspace({ demo, notify }: { demo: DemoConfig | null; n
   );
 
   const handleRepeat = async (orderId: string) => {
+    const token = repeatGen.beginFresh();
     try {
       const payload = await api<RepeatDto>(`/orders/${orderId}/repeat`);
+      if (!repeatGen.isCurrent(token)) return;
       setRepeat(payload);
       setActiveTab("new");
       notify({ kind: "ok", text: `Состав заказа ${payload.publicNumber} перенесён в новый заказ. Проверьте цену до оформления.` });
     } catch (err) {
+      if (!repeatGen.isCurrent(token)) return;
       notify({ kind: "error", text: errorText(err) });
     }
   };
@@ -1760,28 +1779,47 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
     [claims, selectedId],
   );
 
+  const ordersGenRef = useRef<RequestGeneration | null>(null);
+  if (ordersGenRef.current === null) ordersGenRef.current = createRequestGeneration();
+  const ordersGen = ordersGenRef.current;
+
+  const claimsGenRef = useRef<RequestGeneration | null>(null);
+  if (claimsGenRef.current === null) claimsGenRef.current = createRequestGeneration();
+  const claimsGen = claimsGenRef.current;
+
+  const rescheduleWindowsGenRef = useRef<RequestGeneration | null>(null);
+  if (rescheduleWindowsGenRef.current === null) rescheduleWindowsGenRef.current = createRequestGeneration();
+  const rescheduleWindowsGen = rescheduleWindowsGenRef.current;
+
   const loadOrders = useCallback(async () => {
+    const token = ordersGen.beginFresh();
     setLoading(true);
     try {
       const list = await api<OrderListItemDto[]>("/orders");
+      if (!ordersGen.isCurrent(token)) return;
       setOrders(list);
       setListError(null);
       setSelectedId((prev) => (prev && list.some((order) => order.id === prev) ? prev : list[0]?.id ?? null));
     } catch (err) {
+      if (!ordersGen.isCurrent(token)) return;
       setListError(errorText(err));
       setOrders([]);
     } finally {
-      setLoading(false);
+      if (ordersGen.isCurrent(token)) setLoading(false);
     }
-  }, []);
+  }, [ordersGen]);
 
   const loadClaims = useCallback(async () => {
+    const token = claimsGen.beginFresh();
     try {
-      setClaims(await api<ClaimDto[]>("/claims"));
+      const list = await api<ClaimDto[]>("/claims");
+      if (!claimsGen.isCurrent(token)) return;
+      setClaims(list);
     } catch {
+      if (!claimsGen.isCurrent(token)) return;
       setClaims([]);
     }
-  }, []);
+  }, [claimsGen]);
 
   const loadAddresses = useCallback(async () => {
     try {
@@ -1896,20 +1934,26 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
   };
 
   const loadRescheduleWindows = useCallback(async (targetBuildingId: string) => {
-    if (!targetBuildingId) return;
+    if (!targetBuildingId) {
+      rescheduleWindowsGen.invalidate();
+      return;
+    }
+    const token = rescheduleWindowsGen.beginFresh();
     try {
       const [pickup, delivery] = await Promise.all([
         api<WindowDto[]>(`/windows?buildingId=${encodeURIComponent(targetBuildingId)}&kind=pickup`),
         api<WindowDto[]>(`/windows?buildingId=${encodeURIComponent(targetBuildingId)}&kind=delivery`),
       ]);
+      if (!rescheduleWindowsGen.isCurrent(token)) return;
       setReschedulePickupWindows(pickup);
       setRescheduleDeliveryWindows(delivery);
       setReschedulePickupId(pickup[0]?.id ?? "");
       setRescheduleDeliveryId(delivery[0]?.id ?? "");
     } catch (err) {
+      if (!rescheduleWindowsGen.isCurrent(token)) return;
       notify({ kind: "error", text: errorText(err) });
     }
-  }, [notify]);
+  }, [notify, rescheduleWindowsGen]);
 
   const handleReschedule = async () => {
     if (!detail) return;
@@ -3076,7 +3120,17 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [threadDetail, setThreadDetail] = useState<ThreadDetailDto | null>(null);
   const threadDetailPanelRef = useRef<HTMLElement | null>(null);
-  const threadReqRef = useRef(0);
+  const threadsGenRef = useRef<RequestGeneration | null>(null);
+  if (threadsGenRef.current === null) threadsGenRef.current = createRequestGeneration();
+  const threadsGen = threadsGenRef.current;
+
+  const reviewsGenRef = useRef<RequestGeneration | null>(null);
+  if (reviewsGenRef.current === null) reviewsGenRef.current = createRequestGeneration();
+  const reviewsGen = reviewsGenRef.current;
+
+  const threadGenRef = useRef<RequestGeneration | null>(null);
+  if (threadGenRef.current === null) threadGenRef.current = createRequestGeneration();
+  const threadGen = threadGenRef.current;
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -3117,30 +3171,36 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
   }, []);
 
   const loadThreads = useCallback(async () => {
+    const token = threadsGen.beginFresh();
     setLoading(true);
+    setLoadingMoreThreads(false);
     try {
       const page = await fetchThreadsPage(null);
+      if (!threadsGen.isCurrent(token)) return;
       setThreads(page.items);
       setThreadsNextCursor(page.nextCursor);
       setThreadsHasMore(page.hasMore);
       setThreadsTotalCount(page.totalCount);
       setListError(null);
     } catch (err) {
+      if (!threadsGen.isCurrent(token)) return;
       setThreads([]);
       setThreadsNextCursor(null);
       setThreadsHasMore(false);
       setThreadsTotalCount(null);
       setListError(errorText(err));
     } finally {
-      setLoading(false);
+      if (threadsGen.isCurrent(token)) setLoading(false);
     }
-  }, [fetchThreadsPage]);
+  }, [fetchThreadsPage, threadsGen]);
 
   const loadMoreThreads = useCallback(async () => {
     if (!threadsNextCursor || loadingMoreThreads) return;
+    const token = threadsGen.beginAppend();
     setLoadingMoreThreads(true);
     try {
       const page = await fetchThreadsPage(threadsNextCursor);
+      if (!threadsGen.isCurrent(token)) return;
       setThreads((prev) => {
         const base = prev ?? [];
         const seen = new Set(base.map((t) => t.id));
@@ -3150,24 +3210,39 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
       setThreadsHasMore(page.hasMore);
       if (page.totalCount !== null) setThreadsTotalCount(page.totalCount);
     } catch (err) {
+      if (!threadsGen.isCurrent(token)) return;
       notify({ kind: "error", text: errorText(err) });
     } finally {
-      setLoadingMoreThreads(false);
+      if (threadsGen.isCurrent(token)) setLoadingMoreThreads(false);
     }
-  }, [fetchThreadsPage, loadingMoreThreads, notify, threadsNextCursor]);
+  }, [fetchThreadsPage, loadingMoreThreads, notify, threadsGen, threadsNextCursor]);
 
   const loadReviews = useCallback(async () => {
+    const token = reviewsGen.beginFresh();
     try {
-      setReviews(await api<ReviewDto[]>("/reviews"));
+      const list = await api<ReviewDto[]>("/reviews");
+      if (!reviewsGen.isCurrent(token)) return;
+      setReviews(list);
     } catch {
+      if (!reviewsGen.isCurrent(token)) return;
       setReviews([]);
     }
-  }, []);
+  }, [reviewsGen]);
 
   useEffect(() => {
+    let cancelled = false;
     void loadThreads();
-    api<OrderListItemDto[]>("/orders").then(setOrders).catch(() => setOrders([]));
+    api<OrderListItemDto[]>("/orders")
+      .then((list) => {
+        if (!cancelled) setOrders(list);
+      })
+      .catch(() => {
+        if (!cancelled) setOrders([]);
+      });
     void loadReviews();
+    return () => {
+      cancelled = true;
+    };
   }, [loadThreads, loadReviews]);
 
   const handleToggleLike = async (review: ReviewDto) => {
@@ -3188,25 +3263,28 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
   };
 
   const loadThread = useCallback(async (threadId: string) => {
-    const reqId = ++threadReqRef.current;
+    const token = threadGen.beginFresh();
+    setLoadingEarlier(false);
     try {
       const res = await api<ThreadDetailDto>(`/support/threads/${threadId}`);
-      if (threadReqRef.current !== reqId) return;
+      if (!threadGen.isCurrent(token)) return;
       setThreadDetail(res);
     } catch (err) {
-      if (threadReqRef.current !== reqId) return;
+      if (!threadGen.isCurrent(token)) return;
       setThreadDetail(null);
       notify({ kind: "error", text: errorText(err) });
     }
-  }, [notify]);
+  }, [notify, threadGen]);
 
   const loadEarlierMessages = useCallback(async () => {
-    if (!activeThreadId || !threadDetail?.earlierCursor) return;
+    if (!activeThreadId || !threadDetail?.earlierCursor || loadingEarlier) return;
+    const token = threadGen.beginAppend();
     setLoadingEarlier(true);
     try {
       const res = await api<ThreadDetailDto>(
         `/support/threads/${activeThreadId}?beforeCursor=${encodeURIComponent(threadDetail.earlierCursor)}`,
       );
+      if (!threadGen.isCurrent(token)) return;
       setThreadDetail((prev) => {
         if (!prev || prev.thread.id !== activeThreadId) return prev;
         const existing = new Set(prev.messages.map((m) => m.id));
@@ -3220,20 +3298,22 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
         };
       });
     } catch (err) {
+      if (!threadGen.isCurrent(token)) return;
       notify({ kind: "error", text: errorText(err) });
     } finally {
-      setLoadingEarlier(false);
+      if (threadGen.isCurrent(token)) setLoadingEarlier(false);
     }
-  }, [activeThreadId, threadDetail?.earlierCursor, notify]);
+  }, [activeThreadId, loadingEarlier, notify, threadDetail?.earlierCursor, threadGen]);
 
   useEffect(() => {
-    threadReqRef.current += 1;
+    threadGen.invalidate();
     setThreadDetail(null);
+    setLoadingEarlier(false);
     if (!activeThreadId) {
       return;
     }
     void loadThread(activeThreadId);
-  }, [activeThreadId, loadThread]);
+  }, [activeThreadId, loadThread, threadGen]);
 
   // The opened thread is rendered under the list. Without this the screen looks unchanged: nothing
   // scrolls, nothing takes focus, and the customer is left guessing whether the click worked

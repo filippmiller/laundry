@@ -18,6 +18,7 @@ import { ApiError, api, dt, money, newKey } from "../api";
 import { ADMIN_AUDIT_ACTION_LABELS, eventLabel, resourceTypeLabel, ROLE_LABELS, formatError, stateLabel } from "../labels";
 import { ModalDialog } from "../components/ModalDialog";
 import { FinanceMoneyPanel } from "./analytics-panels";
+import { createRequestGeneration, type RequestGeneration } from "./request-generation";
 import { Badge, type BadgeTone } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { Card, CardHeader } from "../components/ui/Card";
@@ -230,6 +231,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
 
   const loadMembers = useCallback(async (queryText: string) => {
     const reqId = ++membersReqRef.current;
+    setMembersLoadingMore(false);
     try {
       const page = await fetchMembersPage({ query: queryText });
       if (membersReqRef.current !== reqId) return;
@@ -272,7 +274,12 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
     }
   }, [membersNextCursor, appliedMembersSearch, notify]);
 
+  const loadAllGenRef = useRef<RequestGeneration | null>(null);
+  if (loadAllGenRef.current === null) loadAllGenRef.current = createRequestGeneration();
+  const loadAllGen = loadAllGenRef.current;
+
   const loadAll = useCallback(async () => {
+    const token = loadAllGen.beginFresh();
     setLoading(true);
     try {
       const [metricsRes, membersRes, signalsRes, auditRes, sessionsRes] = await Promise.allSettled([
@@ -282,6 +289,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
         api<unknown>("/admin/audit-events"),
         api<unknown>("/auth/sessions"),
       ]);
+      if (!loadAllGen.isCurrent(token)) return;
 
       const errors: string[] = [];
 
@@ -323,21 +331,22 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
         notify({ kind: "error", text: errors[0] });
       }
     } finally {
-      setLoading(false);
+      if (loadAllGen.isCurrent(token)) setLoading(false);
     }
-  }, [notify, loadMembers, appliedMembersSearch]);
+  }, [loadAllGen, notify, loadMembers, appliedMembersSearch]);
 
   const handleMembersSearchSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const nextQuery = membersSearch.trim();
-    setAppliedMembersSearch(nextQuery);
-    setLoading(true);
+    if (nextQuery !== appliedMembersSearch) {
+      // Changing appliedMembersSearch triggers useEffect -> loadAll() automatically; avoid firing a duplicate request.
+      setAppliedMembersSearch(nextQuery);
+      return;
+    }
     try {
       await loadMembers(nextQuery);
     } catch (err) {
       notify({ kind: "error", text: formatError(err) });
-    } finally {
-      setLoading(false);
     }
   };
 

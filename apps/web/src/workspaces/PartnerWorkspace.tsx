@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,6 +18,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, dt, money } from "../api";
+import { createRequestGeneration, type RequestGeneration } from "./request-generation";
 import { DocumentPrintModal } from "../components/DocumentPrintModal";
 import { ModalDialog } from "../components/ModalDialog";
 import {
@@ -334,13 +335,19 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
   const [disputeLine, setDisputeLine] = useState<{ id: string; label: string } | null>(null);
   const [disputeReason, setDisputeReason] = useState("");
 
+  const generationRef = useRef<RequestGeneration | null>(null);
+  if (generationRef.current === null) generationRef.current = createRequestGeneration();
+  const generation = generationRef.current;
+
   const loadData = useCallback(async () => {
+    const token = generation.beginFresh();
     setLoading(true);
     try {
       const [ws, acc] = await Promise.all([
         api<PartnerWorkspaceResponse>("/partner/workspace"),
         api<PartnerAccrualsResponse>("/partner/accruals"),
       ]);
+      if (!generation.isCurrent(token)) return;
       setWorkspace(ws);
       setAccruals(acc);
       setSelectedOrderId((prev) => {
@@ -348,11 +355,12 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
         return ws.orders[0]?.orderId ?? null;
       });
     } catch (err) {
+      if (!generation.isCurrent(token)) return;
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      setLoading(false);
+      if (generation.isCurrent(token)) setLoading(false);
     }
-  }, [notify]);
+  }, [generation, notify]);
 
   useEffect(() => {
     void loadData();
