@@ -1755,6 +1755,17 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
   const [rescheduleDeliveryWindows, setRescheduleDeliveryWindows] = useState<WindowDto[]>([]);
   const [reschedulePickupId, setReschedulePickupId] = useState("");
   const [rescheduleDeliveryId, setRescheduleDeliveryId] = useState("");
+  const [rescheduleLoadingWindows, setRescheduleLoadingWindows] = useState(false);
+  const [rescheduleWindowsOwner, setRescheduleWindowsOwner] = useState<{
+    orderId: string;
+    sessionId: number;
+    buildingId: string;
+  } | null>(null);
+  const rescheduleModalSessionRef = useRef(0);
+  const mountedRef = useRef(true);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const selectionGenRef = useRef(0);
   const [printDoc, setPrintDoc] = useState<{ kind: DocumentKind; id: string } | null>(null);
 
   const rescheduleBuildings = useMemo(() => {
@@ -1830,14 +1841,28 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadOrders();
     void loadClaims();
     void loadAddresses();
-  }, [loadOrders, loadClaims, loadAddresses]);
+    return () => {
+      mountedRef.current = false;
+      selectionGenRef.current += 1;
+      detailReqRef.current += 1;
+      rescheduleModalSessionRef.current += 1;
+      ordersGen.invalidate();
+      claimsGen.invalidate();
+      rescheduleWindowsGen.invalidate();
+    };
+  }, [loadOrders, loadClaims, loadAddresses, ordersGen, claimsGen, rescheduleWindowsGen]);
 
   const detailReqRef = useRef(0);
 
-  const loadDetail = useCallback(async (orderId: string) => {
+  const loadDetail = useCallback(async (orderId: string, expectedSelectionGen?: number) => {
+    const targetGen = expectedSelectionGen ?? selectionGenRef.current;
+    if (!mountedRef.current || selectedIdRef.current !== orderId || selectionGenRef.current !== targetGen) {
+      return;
+    }
     const reqId = ++detailReqRef.current;
     setDetailError(null);
     try {
@@ -1846,12 +1871,26 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
         api<FinanceDto>(`/orders/${orderId}/finance`).catch(() => null),
         api<TimelineEventDto[]>(`/orders/${orderId}/timeline`).catch(() => [] as TimelineEventDto[]),
       ]);
-      if (detailReqRef.current !== reqId) return;
+      if (
+        detailReqRef.current !== reqId ||
+        !mountedRef.current ||
+        selectedIdRef.current !== orderId ||
+        selectionGenRef.current !== targetGen
+      ) {
+        return;
+      }
       setDetail(orderDetail);
       setFinance(orderFinance);
       setTimeline(events);
     } catch (err) {
-      if (detailReqRef.current !== reqId) return;
+      if (
+        detailReqRef.current !== reqId ||
+        !mountedRef.current ||
+        selectedIdRef.current !== orderId ||
+        selectionGenRef.current !== targetGen
+      ) {
+        return;
+      }
       setDetail(null);
       setFinance(null);
       setTimeline([]);
@@ -1859,8 +1898,29 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
     }
   }, []);
 
+  const resetRescheduleWindows = useCallback(() => {
+    rescheduleWindowsGen.invalidate();
+    setReschedulePickupWindows([]);
+    setRescheduleDeliveryWindows([]);
+    setReschedulePickupId("");
+    setRescheduleDeliveryId("");
+    setRescheduleWindowsOwner(null);
+    setRescheduleLoadingWindows(false);
+  }, [rescheduleWindowsGen]);
+
+  const closeRescheduleModal = useCallback(() => {
+    rescheduleModalSessionRef.current += 1;
+    setRescheduleOpen(false);
+    resetRescheduleWindows();
+  }, [resetRescheduleWindows]);
+
   useEffect(() => {
+    selectionGenRef.current += 1;
+    const currentGen = selectionGenRef.current;
     detailReqRef.current += 1;
+    rescheduleModalSessionRef.current += 1;
+    setRescheduleOpen(false);
+    resetRescheduleWindows();
     setDetail(null);
     setFinance(null);
     setTimeline([]);
@@ -1868,31 +1928,37 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
     if (!selectedId) {
       return;
     }
-    void loadDetail(selectedId);
-  }, [selectedId, loadDetail]);
+    void loadDetail(selectedId, currentGen);
+    return () => {
+      detailReqRef.current += 1;
+      rescheduleWindowsGen.invalidate();
+    };
+  }, [selectedId, loadDetail, resetRescheduleWindows, rescheduleWindowsGen]);
 
   // The detail of a picked order lives under the list. Without this the screen looks unchanged:
   // nothing scrolls, nothing takes focus, and the user is left guessing whether the click worked.
   useEffect(() => {
-    if (!detail) return;
+    if (!detail || detail.id !== selectedId) return;
     revealRegion(detailPanelRef.current);
-  }, [detail]);
+  }, [detail, selectedId]);
 
   const runAction = async (key: string, fn: () => Promise<void>, okMessage: string) => {
     setBusy(key);
     notify(null);
     try {
       await fn();
-      notify({ kind: "ok", text: okMessage });
+      if (mountedRef.current) notify({ kind: "ok", text: okMessage });
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleCancel = async () => {
-    if (!detail) return;
+    if (!detail || detail.id !== selectedId) return;
+    const targetOrderId = detail.id;
+    const targetGen = selectionGenRef.current;
     if (cancelReason.trim().length < 3) {
       notify({ kind: "error", text: "Укажите причину отмены (не короче 3 символов)" });
       return;
@@ -1900,19 +1966,28 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
     await runAction(
       "cancel",
       async () => {
-        await api(`/orders/${detail.id}/cancel`, {
+        await api(`/orders/${targetOrderId}/cancel`, {
           method: "POST",
           body: { reason: cancelReason.trim() },
         });
-        setCancelReason("");
-        await Promise.all([loadOrders(), loadDetail(detail.id)]);
+        const stillSameSession =
+          mountedRef.current &&
+          selectedIdRef.current === targetOrderId &&
+          selectionGenRef.current === targetGen;
+        const stillViewingTarget = mountedRef.current && selectedIdRef.current === targetOrderId;
+        if (stillSameSession) setCancelReason("");
+        await Promise.all([
+          mountedRef.current ? loadOrders() : Promise.resolve(),
+          stillViewingTarget ? loadDetail(targetOrderId, selectionGenRef.current) : Promise.resolve(),
+        ]);
       },
       "Заказ отменён, слоты освобождены",
     );
   };
 
   const handleAdjustmentDecision = async (adjustmentId: string, accept: boolean) => {
-    if (!detail?.acceptedQuoteHash) {
+    if (!detail || detail.id !== selectedId) return;
+    if (!detail.acceptedQuoteHash) {
       // A silent return left the customer staring at a dead button with no explanation.
       notify({
         kind: "error",
@@ -1920,49 +1995,105 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
       });
       return;
     }
+    const targetOrderId = detail.id;
+    const targetQuoteHash = detail.acceptedQuoteHash;
     await runAction(
       `adjustment-${adjustmentId}`,
       async () => {
         await api(`/adjustments/${adjustmentId}/decision`, {
           method: "POST",
-          body: { accept, quoteHash: detail.acceptedQuoteHash },
+          body: { accept, quoteHash: targetQuoteHash },
         });
-        await Promise.all([loadOrders(), loadDetail(detail.id)]);
+        const stillViewingTarget = mountedRef.current && selectedIdRef.current === targetOrderId;
+        await Promise.all([
+          mountedRef.current ? loadOrders() : Promise.resolve(),
+          stillViewingTarget ? loadDetail(targetOrderId, selectionGenRef.current) : Promise.resolve(),
+        ]);
       },
       accept ? "Доплата согласована, обработка продолжена" : "Предложение отклонено",
     );
   };
 
-  const loadRescheduleWindows = useCallback(async (targetBuildingId: string) => {
+  const loadRescheduleWindows = useCallback(async (
+    targetBuildingId: string,
+    targetOrderId: string,
+    modalSessionId: number,
+  ) => {
+    setReschedulePickupWindows([]);
+    setRescheduleDeliveryWindows([]);
+    setReschedulePickupId("");
+    setRescheduleDeliveryId("");
+    setRescheduleWindowsOwner(null);
     if (!targetBuildingId) {
       rescheduleWindowsGen.invalidate();
+      setRescheduleLoadingWindows(false);
       return;
     }
     const token = rescheduleWindowsGen.beginFresh();
+    setRescheduleLoadingWindows(true);
     try {
       const [pickup, delivery] = await Promise.all([
         api<WindowDto[]>(`/windows?buildingId=${encodeURIComponent(targetBuildingId)}&kind=pickup`),
         api<WindowDto[]>(`/windows?buildingId=${encodeURIComponent(targetBuildingId)}&kind=delivery`),
       ]);
-      if (!rescheduleWindowsGen.isCurrent(token)) return;
+      if (
+        !rescheduleWindowsGen.isCurrent(token) ||
+        !mountedRef.current ||
+        selectedIdRef.current !== targetOrderId ||
+        rescheduleModalSessionRef.current !== modalSessionId
+      ) {
+        return;
+      }
       setReschedulePickupWindows(pickup);
       setRescheduleDeliveryWindows(delivery);
       setReschedulePickupId(pickup[0]?.id ?? "");
       setRescheduleDeliveryId(delivery[0]?.id ?? "");
+      setRescheduleWindowsOwner({
+        orderId: targetOrderId,
+        sessionId: modalSessionId,
+        buildingId: targetBuildingId,
+      });
     } catch (err) {
-      if (!rescheduleWindowsGen.isCurrent(token)) return;
+      if (
+        !rescheduleWindowsGen.isCurrent(token) ||
+        !mountedRef.current ||
+        selectedIdRef.current !== targetOrderId ||
+        rescheduleModalSessionRef.current !== modalSessionId
+      ) {
+        return;
+      }
       notify({ kind: "error", text: errorText(err) });
+    } finally {
+      if (rescheduleWindowsGen.isCurrent(token) && mountedRef.current) {
+        setRescheduleLoadingWindows(false);
+      }
     }
   }, [notify, rescheduleWindowsGen]);
 
   const handleReschedule = async () => {
-    if (!detail) return;
+    if (!detail || detail.id !== selectedId) return;
+    if (
+      !rescheduleBuildingId ||
+      rescheduleLoadingWindows ||
+      !rescheduleWindowsOwner ||
+      rescheduleWindowsOwner.orderId !== detail.id ||
+      rescheduleWindowsOwner.sessionId !== rescheduleModalSessionRef.current ||
+      rescheduleWindowsOwner.buildingId !== rescheduleBuildingId
+    ) {
+      notify({ kind: "error", text: "Выберите дом и дождитесь загрузки актуальных окон" });
+      return;
+    }
     const pickupWindow = openReschedulePickup.find((window) => window.id === reschedulePickupId);
     const deliveryWindow = openRescheduleDelivery.find((window) => window.id === rescheduleDeliveryId);
     if (!pickupWindow || !deliveryWindow) {
       notify({ kind: "error", text: "Выберите открытые окно забора и окно доставки" });
       return;
     }
+    const targetOrderId = detail.id;
+    const targetGen = selectionGenRef.current;
+    const targetModalSession = rescheduleModalSessionRef.current;
+    const targetPickupId = reschedulePickupId;
+    const targetDeliveryId = rescheduleDeliveryId;
     // A confirmed order still needs its capacity attached; a scheduled order swaps both legs.
     const isSchedule = detail.lifecycleState === "confirmed";
     await runAction(
@@ -1971,13 +2102,13 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
         const pair = await api<HoldPairDto>("/slots/holds/pair", {
           method: "POST",
           body: {
-            pickupWindowId: reschedulePickupId,
-            deliveryWindowId: rescheduleDeliveryId,
+            pickupWindowId: targetPickupId,
+            deliveryWindowId: targetDeliveryId,
             ttlMinutes: HOLD_TTL_MINUTES,
           },
         });
         try {
-          await api(`/orders/${detail.id}/${isSchedule ? "schedule" : "reschedule"}`, {
+          await api(`/orders/${targetOrderId}/${isSchedule ? "schedule" : "reschedule"}`, {
             method: "POST",
             body: {
               pickupReservationId: pair.pickup.reservationId,
@@ -1997,19 +2128,29 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
           ]);
           throw err;
         }
-        setRescheduleOpen(false);
-        await loadDetail(detail.id);
+        const stillSameSession =
+          mountedRef.current &&
+          selectedIdRef.current === targetOrderId &&
+          selectionGenRef.current === targetGen;
+        if (stillSameSession && rescheduleModalSessionRef.current === targetModalSession) {
+          closeRescheduleModal();
+        }
+        if (mountedRef.current && selectedIdRef.current === targetOrderId) {
+          await loadDetail(targetOrderId, selectionGenRef.current);
+        }
       },
       isSchedule ? "Слоты заказа забронированы" : "Слоты заказа перенесены",
     );
   };
 
   const handleClaim = async () => {
-    if (!detail) return;
-    const liveSnap = getOwnerUploadSnapshot(evidenceOwnerKey("order", detail.id));
+    if (!detail || detail.id !== selectedId) return;
+    const targetOrderId = detail.id;
+    const targetGen = selectionGenRef.current;
+    const liveSnap = getOwnerUploadSnapshot(evidenceOwnerKey("order", targetOrderId));
     if (
       liveSnap.uploadingCount > 0 ||
-      (currentClaimEvidence.ownerId === detail.id && currentClaimEvidence.uploadingCount > 0)
+      (currentClaimEvidence.ownerId === targetOrderId && currentClaimEvidence.uploadingCount > 0)
     ) {
       notify({ kind: "error", text: "Дождитесь завершения загрузки файлов…" });
       return;
@@ -2019,13 +2160,13 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
       return;
     }
     const evidenceIds =
-      currentClaimEvidence.ownerId === detail.id && currentClaimEvidence.ids.length > 0
+      currentClaimEvidence.ownerId === targetOrderId && currentClaimEvidence.ids.length > 0
         ? currentClaimEvidence.ids
         : [];
     await runAction(
       "claim",
       async () => {
-        await api(`/orders/${detail.id}/claims`, {
+        await api(`/orders/${targetOrderId}/claims`, {
           method: "POST",
           body: {
             claimType,
@@ -2034,37 +2175,44 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
             ...(evidenceIds.length > 0 ? { evidenceIds } : {}),
           },
         });
-        setClaimDescription("");
-        setClaimGarments([]);
-        setClaimEvidenceByOwner((prev) => ({
-          ...prev,
-          [detail.id]: {
-            ids: [],
-            uploadingCount: getOwnerUploadSnapshot(evidenceOwnerKey("order", detail.id)).uploadingCount,
-            hasError: false,
-          },
-        }));
-        setClaimEvidenceRefreshKey((key) => key + 1);
-        await loadClaims();
+        if (mountedRef.current) {
+          if (selectedIdRef.current === targetOrderId && selectionGenRef.current === targetGen) {
+            setClaimDescription("");
+            setClaimGarments([]);
+          }
+          setClaimEvidenceByOwner((prev) => ({
+            ...prev,
+            [targetOrderId]: {
+              ids: [],
+              uploadingCount: getOwnerUploadSnapshot(evidenceOwnerKey("order", targetOrderId)).uploadingCount,
+              hasError: false,
+            },
+          }));
+          setClaimEvidenceRefreshKey((key) => key + 1);
+          await loadClaims();
+        }
       },
       "Претензия открыта",
     );
   };
 
   const handleInvoice = async () => {
-    if (!detail) return;
+    if (!detail || detail.id !== selectedId) return;
+    const targetOrderId = detail.id;
     await runAction(
       "invoice",
       async () => {
-        await api("/finance/invoices", { method: "POST", body: { orderId: detail.id } });
-        await loadDetail(detail.id);
+        await api("/finance/invoices", { method: "POST", body: { orderId: targetOrderId } });
+        if (mountedRef.current && selectedIdRef.current === targetOrderId) {
+          await loadDetail(targetOrderId, selectionGenRef.current);
+        }
       },
       "Счёт сформирован",
     );
   };
 
   const handlePay = async () => {
-    if (!detail || !invoice) {
+    if (!detail || detail.id !== selectedId || !invoice) {
       notify({ kind: "error", text: "Сначала сформируйте счёт" });
       return;
     }
@@ -2072,21 +2220,27 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
       notify({ kind: "error", text: "Нет открытого счёта к оплате" });
       return;
     }
+    const targetOrderId = detail.id;
+    const targetAmountKopeks = invoice.totalKopeks;
     await runAction(
       "pay",
       async () => {
         await api("/finance/payments/capture", {
           method: "POST",
-          body: { orderId: detail.id, amountKopeks: invoice.totalKopeks },
+          body: { orderId: targetOrderId, amountKopeks: targetAmountKopeks },
         });
-        await loadDetail(detail.id);
+        if (mountedRef.current && selectedIdRef.current === targetOrderId) {
+          await loadDetail(targetOrderId, selectionGenRef.current);
+        }
       },
       "Тестовый платёж зафиксирован в демо-провайдере",
     );
   };
 
   const handleReview = async () => {
-    if (!detail) return;
+    if (!detail || detail.id !== selectedId) return;
+    const targetOrderId = detail.id;
+    const targetGen = selectionGenRef.current;
     const parsedRating = Number(rating);
     if (!Number.isInteger(parsedRating) || parsedRating < 1 || parsedRating > 5) {
       notify({ kind: "error", text: "Оценка должна быть от 1 до 5" });
@@ -2097,9 +2251,15 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
       async () => {
         await api("/reviews", {
           method: "POST",
-          body: { orderId: detail.id, rating: parsedRating, body: reviewBody.trim() },
+          body: { orderId: targetOrderId, rating: parsedRating, body: reviewBody.trim() },
         });
-        setReviewBody("");
+        if (
+          mountedRef.current &&
+          selectedIdRef.current === targetOrderId &&
+          selectionGenRef.current === targetGen
+        ) {
+          setReviewBody("");
+        }
       },
       "Отзыв опубликован",
     );
@@ -2118,6 +2278,18 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
   const openRescheduleDelivery = useMemo(
     () => rescheduleDeliveryWindows.filter((window) => !isWindowClosed(window, Date.now())),
     [rescheduleDeliveryWindows],
+  );
+  const rescheduleReady = Boolean(
+    detail &&
+    detail.id === selectedId &&
+    rescheduleBuildingId &&
+    !rescheduleLoadingWindows &&
+    rescheduleWindowsOwner &&
+    rescheduleWindowsOwner.orderId === detail.id &&
+    rescheduleWindowsOwner.sessionId === rescheduleModalSessionRef.current &&
+    rescheduleWindowsOwner.buildingId === rescheduleBuildingId &&
+    openReschedulePickup.some((window) => window.id === reschedulePickupId) &&
+    openRescheduleDelivery.some((window) => window.id === rescheduleDeliveryId),
   );
 
   return (
@@ -2179,7 +2351,7 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
         </div>
       )}
 
-      {detail && (
+      {detail && detail.id === selectedId && (
         <>
           <section className="panel" ref={detailPanelRef}>
             <div className="panel-head">
@@ -2248,6 +2420,7 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
                 className="secondary"
                 disabled={isBusy || !canBookSlots}
                 onClick={() => {
+                  const sessionId = ++rescheduleModalSessionRef.current;
                   setRescheduleOpen(true);
                   const orderAddressBuilding = detail.addressId
                     ? addresses.find((a) => a.id === detail.addressId)?.buildingId
@@ -2259,7 +2432,7 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
                     demo?.buildings?.[0]?.id ??
                     "";
                   setRescheduleBuildingId(initialBuilding);
-                  void loadRescheduleWindows(initialBuilding);
+                  void loadRescheduleWindows(initialBuilding, detail.id, sessionId);
                 }}
               >
                 <Calendar size={16} aria-hidden="true" />
@@ -2634,7 +2807,7 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
       <ModalDialog
         open={rescheduleOpen}
         title={canSchedule ? "Бронирование слотов заказа" : "Перенос слотов заказа"}
-        onClose={() => setRescheduleOpen(false)}
+        onClose={closeRescheduleModal}
       >
         <div className="field">
           <label htmlFor={`${uid}-reschedule-building`}>Дом</label>
@@ -2642,8 +2815,13 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
             id={`${uid}-reschedule-building`}
             value={rescheduleBuildingId}
             onChange={(event) => {
-              setRescheduleBuildingId(event.target.value);
-              void loadRescheduleWindows(event.target.value);
+              const nextBuilding = event.target.value;
+              setRescheduleBuildingId(nextBuilding);
+              if (detail && detail.id === selectedId) {
+                void loadRescheduleWindows(nextBuilding, detail.id, rescheduleModalSessionRef.current);
+              } else {
+                resetRescheduleWindows();
+              }
             }}
           >
             <option value="">Выберите дом</option>
@@ -2682,7 +2860,12 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
           </select>
         </div>
         <div className="button-row">
-          <button type="button" className="primary" disabled={isBusy} onClick={() => void handleReschedule()}>
+          <button
+            type="button"
+            className="primary"
+            disabled={isBusy || !rescheduleReady}
+            onClick={() => void handleReschedule()}
+          >
             <Calendar size={16} aria-hidden="true" />
             <span>{canSchedule ? "Забронировать слоты" : "Перенести заказ"}</span>
           </button>
@@ -3131,6 +3314,12 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
   const threadGenRef = useRef<RequestGeneration | null>(null);
   if (threadGenRef.current === null) threadGenRef.current = createRequestGeneration();
   const threadGen = threadGenRef.current;
+  const mountedRef = useRef(true);
+  const activeThreadIdRef = useRef<string | null>(activeThreadId);
+  activeThreadIdRef.current = activeThreadId;
+  const threadSelectionGenRef = useRef(0);
+  const [threadLoading, setThreadLoading] = useState(false);
+  const threadLoadingRef = useRef(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -3230,6 +3419,7 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
   }, [reviewsGen]);
 
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
     void loadThreads();
     api<OrderListItemDto[]>("/orders")
@@ -3242,8 +3432,13 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
     void loadReviews();
     return () => {
       cancelled = true;
+      mountedRef.current = false;
+      threadSelectionGenRef.current += 1;
+      threadGen.invalidate();
+      threadsGen.invalidate();
+      reviewsGen.invalidate();
     };
-  }, [loadThreads, loadReviews]);
+  }, [loadThreads, loadReviews, threadGen, threadsGen, reviewsGen]);
 
   const handleToggleLike = async (review: ReviewDto) => {
     setBusy(`like-${review.id}`);
@@ -3262,31 +3457,74 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
     }
   };
 
-  const loadThread = useCallback(async (threadId: string) => {
+  const loadThread = useCallback(async (threadId: string, expectedSelectionGen?: number) => {
+    const targetGen = expectedSelectionGen ?? threadSelectionGenRef.current;
+    if (!mountedRef.current || activeThreadIdRef.current !== threadId || threadSelectionGenRef.current !== targetGen) {
+      return;
+    }
     const token = threadGen.beginFresh();
+    threadLoadingRef.current = true;
+    setThreadLoading(true);
     setLoadingEarlier(false);
     try {
       const res = await api<ThreadDetailDto>(`/support/threads/${threadId}`);
-      if (!threadGen.isCurrent(token)) return;
+      if (
+        !threadGen.isCurrent(token) ||
+        !mountedRef.current ||
+        activeThreadIdRef.current !== threadId ||
+        threadSelectionGenRef.current !== targetGen
+      ) {
+        return;
+      }
       setThreadDetail(res);
     } catch (err) {
-      if (!threadGen.isCurrent(token)) return;
+      if (
+        !threadGen.isCurrent(token) ||
+        !mountedRef.current ||
+        activeThreadIdRef.current !== threadId ||
+        threadSelectionGenRef.current !== targetGen
+      ) {
+        return;
+      }
       setThreadDetail(null);
       notify({ kind: "error", text: errorText(err) });
+    } finally {
+      if (threadGen.isCurrent(token)) {
+        threadLoadingRef.current = false;
+        if (mountedRef.current) setThreadLoading(false);
+      }
     }
   }, [notify, threadGen]);
 
   const loadEarlierMessages = useCallback(async () => {
-    if (!activeThreadId || !threadDetail?.earlierCursor || loadingEarlier) return;
+    if (
+      !activeThreadId ||
+      !threadDetail ||
+      threadDetail.thread.id !== activeThreadId ||
+      !threadDetail.earlierCursor ||
+      loadingEarlier ||
+      threadLoadingRef.current
+    ) {
+      return;
+    }
+    const targetThreadId = activeThreadId;
+    const targetGen = threadSelectionGenRef.current;
     const token = threadGen.beginAppend();
     setLoadingEarlier(true);
     try {
       const res = await api<ThreadDetailDto>(
-        `/support/threads/${activeThreadId}?beforeCursor=${encodeURIComponent(threadDetail.earlierCursor)}`,
+        `/support/threads/${targetThreadId}?beforeCursor=${encodeURIComponent(threadDetail.earlierCursor)}`,
       );
-      if (!threadGen.isCurrent(token)) return;
+      if (
+        !threadGen.isCurrent(token) ||
+        !mountedRef.current ||
+        activeThreadIdRef.current !== targetThreadId ||
+        threadSelectionGenRef.current !== targetGen
+      ) {
+        return;
+      }
       setThreadDetail((prev) => {
-        if (!prev || prev.thread.id !== activeThreadId) return prev;
+        if (!prev || prev.thread.id !== targetThreadId) return prev;
         const existing = new Set(prev.messages.map((m) => m.id));
         const prepended = res.messages.filter((m) => !existing.has(m.id));
         return {
@@ -3298,30 +3536,49 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
         };
       });
     } catch (err) {
-      if (!threadGen.isCurrent(token)) return;
+      if (
+        !threadGen.isCurrent(token) ||
+        !mountedRef.current ||
+        activeThreadIdRef.current !== targetThreadId ||
+        threadSelectionGenRef.current !== targetGen
+      ) {
+        return;
+      }
       notify({ kind: "error", text: errorText(err) });
     } finally {
-      if (threadGen.isCurrent(token)) setLoadingEarlier(false);
+      if (
+        threadGen.isCurrent(token) &&
+        mountedRef.current &&
+        activeThreadIdRef.current === targetThreadId &&
+        threadSelectionGenRef.current === targetGen
+      ) {
+        setLoadingEarlier(false);
+      }
     }
-  }, [activeThreadId, loadingEarlier, notify, threadDetail?.earlierCursor, threadGen]);
+  }, [activeThreadId, loadingEarlier, notify, threadDetail, threadGen]);
 
   useEffect(() => {
+    threadSelectionGenRef.current += 1;
+    const currentGen = threadSelectionGenRef.current;
     threadGen.invalidate();
     setThreadDetail(null);
     setLoadingEarlier(false);
     if (!activeThreadId) {
       return;
     }
-    void loadThread(activeThreadId);
+    void loadThread(activeThreadId, currentGen);
+    return () => {
+      threadGen.invalidate();
+    };
   }, [activeThreadId, loadThread, threadGen]);
 
   // The opened thread is rendered under the list. Without this the screen looks unchanged: nothing
   // scrolls, nothing takes focus, and the customer is left guessing whether the click worked
   // (P1-06).
   useEffect(() => {
-    if (!threadDetail) return;
+    if (!threadDetail || threadDetail.thread.id !== activeThreadId) return;
     revealRegion(threadDetailPanelRef.current);
-  }, [threadDetail]);
+  }, [threadDetail, activeThreadId]);
 
   const handleOpenThread = async () => {
     if (!orderId) {
@@ -3339,38 +3596,47 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
         method: "POST",
         body: { orderId, subject: subject.trim(), body: body.trim() },
       });
+      if (!mountedRef.current) return;
       setSubject("");
       setBody("");
       await loadThreads();
+      if (!mountedRef.current) return;
       setActiveThreadId(created.threadId);
       notify({ kind: "ok", text: "Обращение создано" });
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleReply = async () => {
-    if (!activeThreadId) return;
-    if (reply.trim().length < 1) {
+    if (!activeThreadId || !threadDetail || threadDetail.thread.id !== activeThreadId) return;
+    const targetThreadId = activeThreadId;
+    const submittedText = reply;
+    if (submittedText.trim().length < 1) {
       notify({ kind: "error", text: "Введите текст сообщения" });
       return;
     }
     setBusy("reply");
     notify(null);
     try {
-      await api(`/support/threads/${activeThreadId}/messages`, {
+      await api(`/support/threads/${targetThreadId}/messages`, {
         method: "POST",
-        body: { body: reply.trim() },
+        body: { body: submittedText.trim() },
       });
-      setReply("");
-      await loadThread(activeThreadId);
-      notify({ kind: "ok", text: "Сообщение отправлено" });
+      if (!mountedRef.current) return;
+      // Clear only the exact submitted draft in the target thread, preserving any newer edits
+      // and never touching a different thread's draft.
+      setReplyDrafts((prev) => (prev[targetThreadId] === submittedText ? { ...prev, [targetThreadId]: "" } : prev));
+      if (activeThreadIdRef.current === targetThreadId) {
+        await loadThread(targetThreadId, threadSelectionGenRef.current);
+      }
+      if (mountedRef.current) notify({ kind: "ok", text: "Сообщение отправлено" });
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   };
 
@@ -3446,7 +3712,7 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
         )}
       </section>
 
-      {threadDetail && (
+      {threadDetail && threadDetail.thread.id === activeThreadId && (
         <section className="panel" ref={threadDetailPanelRef}>
           <div className="panel-head">
             <h3 className="panel-title u-m-0px" tabIndex={-1}>{threadDetail.thread.subject}</h3>
@@ -3459,7 +3725,7 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={loadingEarlier || isBusy}
+                disabled={threadLoading || loadingEarlier || isBusy}
                 onClick={() => void loadEarlierMessages()}
               >
                 {loadingEarlier ? "Загрузка более ранних…" : "Загрузить более ранние сообщения"}

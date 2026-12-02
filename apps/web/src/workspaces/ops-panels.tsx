@@ -492,7 +492,7 @@ export function StuckOrdersPanel({
     setLoadingMoreEscalations(true);
     try {
       const result = await api<StuckOrdersResponse>(
-        `/ops/stuck-orders?minutes=30&escalationsCursor=${encodeURIComponent(cursor)}&itemsLimit=1`,
+        `/ops/stuck-orders?minutes=30&escalationsCursor=${encodeURIComponent(cursor)}&itemsLimit=0`,
       );
       if (!escalationsGen.isCurrent(token)) return;
       setData(prev => {
@@ -522,7 +522,7 @@ export function StuckOrdersPanel({
     setLoadingMoreItems(true);
     try {
       const result = await api<StuckOrdersResponse>(
-        `/ops/stuck-orders?minutes=30&itemsCursor=${encodeURIComponent(cursor)}&escalationsLimit=1`,
+        `/ops/stuck-orders?minutes=30&itemsCursor=${encodeURIComponent(cursor)}&escalationsLimit=0`,
       );
       if (!itemsGen.isCurrent(token)) return;
       setData(prev => {

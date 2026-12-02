@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/api/server.js";
 import { createDb, type Db } from "../src/db/client.js";
-import { seedAddress, seedCatalog, seedWindow } from "./fixtures.js";
+import { DEFAULT_DELIVERY_ENDS_AT, DEFAULT_DELIVERY_STARTS_AT, seedAddress, seedCatalog, seedWindow } from "./fixtures.js";
 
 describe.skipIf(!process.env.TEST_DATABASE_URL)("HTTP API contract", () => {
   let db: Db;
@@ -60,8 +60,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("HTTP API contract", () => {
       organizationId: seed.organizationId,
       buildingId: seed.buildingId,
       kind: "delivery",
-      startsAt: new Date("2026-12-02T10:00:00Z"),
-      endsAt: new Date("2026-12-02T12:00:00Z"),
+      startsAt: DEFAULT_DELIVERY_STARTS_AT,
+      endsAt: DEFAULT_DELIVERY_ENDS_AT,
       capacityOrders: 5,
     }).returning();
     const payload = {

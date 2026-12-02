@@ -78,6 +78,9 @@ export type SupportDraftController = {
    * answer it.
    */
   discardDraft: (threadId: string) => void;
+  /** Re-attaches UI callbacks after a workspace remount without spawning a second writer. */
+  reattach: (onError?: (message: string) => void) => void;
+  /** Detaches UI listeners and flushes pending debounced writes without aborting in-flight saves or sent-cleanups. */
   dispose: () => void;
 };
 
@@ -150,7 +153,11 @@ export function createSupportDraftController(opts: {
   const records = new Map<string, ThreadRecord>();
   const listeners = new Set<(snapshot: SupportDraftSnapshot) => void>();
   let activeThreadId: string | null = null;
-  let disposed = false;
+  let detached = false;
+  let onErrorHandler = opts.onError;
+  const reportError = (message: string) => {
+    if (!detached) onErrorHandler?.(message);
+  };
   let snapshot: SupportDraftSnapshot = {
     threadId: null,
     status: "clean",
@@ -319,7 +326,6 @@ export function createSupportDraftController(opts: {
     clearTimer(record);
     record.timer = timer.setTimeout(() => {
       record.timer = null;
-      if (disposed) return;
       void performSave(record);
     }, debounceMs);
   };
@@ -333,7 +339,6 @@ export function createSupportDraftController(opts: {
    * typed during the write would never reach the server.
    */
   const reconcile = (record: ThreadRecord) => {
-    if (disposed) return;
     // The queued write is answered by this comparison: the box itself says what is missing.
     record.saveQueued = false;
     // Defense in depth: if the server is confirmed empty with no ambiguous PUT and the box is
@@ -369,7 +374,6 @@ export function createSupportDraftController(opts: {
     record: ThreadRecord,
     optsSave: { explicitRetry?: boolean } = {},
   ): Promise<void> => {
-    if (disposed) return;
     if (record.saving) {
       // Only one write per thread may run at a time: a second one waits for the first.
       record.saveQueued = true;
@@ -503,7 +507,7 @@ export function createSupportDraftController(opts: {
   };
 
   const openThread = async (threadId: string): Promise<void> => {
-    if (disposed) return;
+    if (detached) return;
     const record = ensureRecord(threadId);
     activeThreadId = threadId;
     clearTimer(record);
@@ -533,7 +537,7 @@ export function createSupportDraftController(opts: {
       stored = typeof draft?.body === "string" ? draft.body : "";
     } catch (err) {
       // Ignore superseded loads completely.
-      if (disposed || myLoadEpoch !== record.loadEpoch) return;
+      if (myLoadEpoch !== record.loadEpoch) return;
       record.loadSettled = true;
       const staleAgainstWrite =
         startedDuringWrite ||
@@ -589,10 +593,10 @@ export function createSupportDraftController(opts: {
       record.failedAction = null;
       record.status = "error";
       emit();
-      opts.onError?.(record.error);
+      reportError(record.error);
       return;
     }
-    if (disposed || myLoadEpoch !== record.loadEpoch) return;
+    if (myLoadEpoch !== record.loadEpoch) return;
 
     record.loadSettled = true;
     const staleAgainstWrite =
@@ -664,7 +668,7 @@ export function createSupportDraftController(opts: {
   };
 
   const setBody = (body: string) => {
-    if (disposed) return;
+    if (detached) return;
     const record = activeThreadId ? records.get(activeThreadId) : undefined;
     if (!record) return;
     record.body = body;
@@ -695,7 +699,7 @@ export function createSupportDraftController(opts: {
   };
 
   const retry = async (): Promise<void> => {
-    if (disposed) return;
+    if (detached) return;
     const record = activeThreadId ? records.get(activeThreadId) : undefined;
     if (!record) return;
     if (record.errorScope === "load") {
@@ -787,11 +791,32 @@ export function createSupportDraftController(opts: {
     requestWrite(record);
   };
 
+  const reattach = (nextOnError?: (message: string) => void) => {
+    detached = false;
+    if (nextOnError !== undefined) onErrorHandler = nextOnError;
+    emit();
+  };
+
   const dispose = () => {
-    disposed = true;
-    for (const record of records.values()) clearTimer(record);
-    records.clear();
+    // Detach UI listeners and silence toasts, but never drop pending debounced edits or
+    // in-flight sent-cleanups (LND-PRE-07): flush pending timers immediately and retain
+    // records so a post-unmount markSent() or settled GET can finish cleanly.
+    detached = true;
     listeners.clear();
+    for (const record of records.values()) {
+      const hadTimer = record.timer !== null;
+      if (hadTimer) {
+        clearTimer(record);
+        requestWrite(record);
+        continue;
+      }
+      if (record.loadSettled && !record.saving) {
+        const action = pendingAction(record);
+        if (action && !(record.error && action === record.failedAction)) {
+          requestWrite(record);
+        }
+      }
+    }
   };
 
   return {
@@ -807,6 +832,7 @@ export function createSupportDraftController(opts: {
     retry,
     markSent,
     discardDraft,
+    reattach,
     dispose,
   };
 }

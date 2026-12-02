@@ -1,0 +1,1 @@
+CREATE INDEX "outbox_order_activity_idx" ON "outbox_events" USING btree ("organization_id","aggregate_id","created_at" DESC NULLS LAST) WHERE "outbox_events"."aggregate_type" = 'order' AND "outbox_events"."event_type" NOT IN ('order.escalated', 'order.escalation_resolved');

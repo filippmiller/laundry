@@ -1363,6 +1363,9 @@ function encodeQueueCursor(cursor: QueueCursor): string {
 const QUEUE_CURSOR_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function decodeQueueCursor(raw: string): { createdAt: string; id: string; priority?: 0 | 1 } {
+  if (!raw || raw.length > 256) {
+    throw new AppError("VALIDATION_ERROR", "INVALID_CURSOR");
+  }
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<QueueCursor>;
     if (typeof parsed.createdAt !== "string" || typeof parsed.id !== "string" || !QUEUE_CURSOR_UUID_RE.test(parsed.id)) {

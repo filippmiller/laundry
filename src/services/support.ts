@@ -362,7 +362,10 @@ export async function putThreadDraft(
     organizationId: principal.organizationId, scope: "support:draft", key: input.key, actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
-    await loadThread(tx, principal, input.threadId);
+    const { thread } = await loadThread(tx, principal, input.threadId, { lock: true });
+    if (thread.state !== "open") {
+      throw new AppError("INVALID_TRANSITION", "THREAD_CLOSED", { state: thread.state });
+    }
     const [draft] = await tx.insert(supportMessageDrafts).values({
       organizationId: principal.organizationId,
       threadId: input.threadId,

@@ -9,7 +9,7 @@ import {
   partnerDisputes, partnerInvoiceLines, partnerServiceAccruals, processingOperations,
   qualityChecks, routes, routeStops, seals, serviceWindows, shiftReconciliationAdjustments,
 } from "../../src/db/schema.js";
-import { makePrincipal, seedAddress, seedCatalog, seedDeliveryWindow, seedUser, seedWindow } from "../fixtures.js";
+import { fixtureUtcDate, makePrincipal, seedAddress, seedCatalog, seedDeliveryWindow, seedUser, seedWindow } from "../fixtures.js";
 import { seedFullOrder, seedPartnerForOrder, seedSeal } from "../operations-fixtures.js";
 import { login, uniquePhone } from "./_fixtures.js";
 import { canonicalScanHash } from "../../src/core/scan-hash.js";
@@ -105,8 +105,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 5 Ops Remediation (LND-PRO
       organizationId: seed.organizationId,
       courierId,
       state: "active",
-      startsAt: options.shiftStartsAt ?? new Date("2026-12-01T09:00:00.000Z"),
-      endsAt: options.shiftEndsAt ?? new Date("2026-12-01T18:00:00.000Z"),
+      startsAt: options.shiftStartsAt ?? fixtureUtcDate(1, 9, 0),
+      endsAt: options.shiftEndsAt ?? fixtureUtcDate(1, 18, 0),
     }).returning();
 
     return {
@@ -524,8 +524,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 5 Ops Remediation (LND-PRO
     expect(delStop.windowEnd?.toISOString()).toBe(deliveryWin.endsAt.toISOString());
 
     const [delRoute] = await db.select().from(routes).where(eq(routes.id, delStop.routeId));
-    expect(delRoute.plannedStart.toISOString()).toBe("2026-12-01T09:00:00.000Z");
-    expect(delRoute.plannedEnd.toISOString()).toBe("2026-12-01T18:00:00.000Z");
+    expect(delRoute.plannedStart.toISOString()).toBe(fixtureUtcDate(1, 9, 0).toISOString());
+    expect(delRoute.plannedEnd.toISOString()).toBe(fixtureUtcDate(1, 18, 0).toISOString());
 
     const [delEvent] = await db.select().from(outboxEvents)
       .where(and(eq(outboxEvents.aggregateId, f.orderId), eq(outboxEvents.eventType, "order.dispatch")))
@@ -538,8 +538,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 5 Ops Remediation (LND-PRO
     });
 
     // Explicit window override overlapping shift populates custom window and records windowOverridden: true
-    const customStart = new Date("2026-12-01T14:00:00.000Z");
-    const customEnd = new Date("2026-12-01T16:00:00.000Z");
+    const customStart = fixtureUtcDate(1, 14, 0);
+    const customEnd = fixtureUtcDate(1, 16, 0);
     const delOverride = await assignDelivery(db, f.dispatcher, {
       orderId: f.orderId,
       shiftId: f.shiftId,
@@ -568,7 +568,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 5 Ops Remediation (LND-PRO
   it("LND-PRO-004 (CLS-003): retires containerAssignments on outbound repacking, delivery, closure; keeps returnUnprocessedOrder binding active until delivery", async () => {
     // 1. Outbound repacking on QC pass -> partnerWorkspace shows only active outbound -> delivery retires it -> reusable
     const f = await seedFullOrder(db, { state: "pickup_assigned" });
-    await db.update(courierShifts).set({ endsAt: new Date("2026-12-03T18:00:00.000Z") }).where(eq(courierShifts.id, f.shiftId));
+    await db.update(courierShifts).set({ endsAt: fixtureUtcDate(3, 18, 0) }).where(eq(courierShifts.id, f.shiftId));
     const inSeal = await seedSeal(db, f.organizationId);
     const outSeal = await seedSeal(db, f.organizationId);
     const partner = await seedPartnerForOrder(db, f);
@@ -663,7 +663,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 5 Ops Remediation (LND-PRO
 
     // 2. CLS-003: returnUnprocessedOrder keeps containerAssignments active through ready/out_for_delivery until delivered
     const f2 = await seedFullOrder(db, { state: "pickup_assigned" });
-    await db.update(courierShifts).set({ endsAt: new Date("2026-12-03T18:00:00.000Z") }).where(eq(courierShifts.id, f2.shiftId));
+    await db.update(courierShifts).set({ endsAt: fixtureUtcDate(3, 18, 0) }).where(eq(courierShifts.id, f2.shiftId));
     const seal2 = await seedSeal(db, f2.organizationId);
     const partner2 = await seedPartnerForOrder(db, f2);
     const bag2 = `BAG-RET-${rid().slice(0, 6)}`;

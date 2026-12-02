@@ -24,7 +24,7 @@ import {
 import { buildApp } from "../../src/api/server.js";
 import { hashRequest } from "../../src/core/idempotency.js";
 import { canonicalScanHash } from "../../src/core/scan-hash.js";
-import { seedAddress, seedCatalog, seedDeliveryWindow, seedWindow } from "../fixtures.js";
+import { fixtureUtcDate, seedAddress, seedCatalog, seedDeliveryWindow, seedWindow } from "../fixtures.js";
 import { login, seedPartner, seedTenant, uniquePhone } from "../api/_fixtures.js";
 
 function cookieHeader(cookie: string, extra: Record<string, string> = {}) {
@@ -217,7 +217,7 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       method: "POST",
       url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     });
     expect(shiftRes.statusCode).toBe(200);
     const { shiftId } = shiftRes.json() as { shiftId: string };
@@ -383,7 +383,7 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       method: "POST",
       url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
 
     const { stopId: pickupStopId } = (await app.inject({
@@ -574,16 +574,16 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       organizationId: seed.organizationId,
       buildingId: seed.buildingId,
       kind: "pickup",
-      startsAt: new Date("2026-12-03T10:00:00.000Z"),
-      endsAt: new Date("2026-12-03T12:00:00.000Z"),
+      startsAt: fixtureUtcDate(3, 10, 0),
+      endsAt: fixtureUtcDate(3, 12, 0),
       capacityOrders: 4,
     }).returning();
     const [d2] = await db.insert(serviceWindows).values({
       organizationId: seed.organizationId,
       buildingId: seed.buildingId,
       kind: "delivery",
-      startsAt: new Date("2026-12-04T10:00:00.000Z"),
-      endsAt: new Date("2026-12-04T12:00:00.000Z"),
+      startsAt: fixtureUtcDate(4, 10, 0),
+      endsAt: fixtureUtcDate(4, 12, 0),
       capacityOrders: 4,
     }).returning();
 
@@ -660,7 +660,7 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       method: "POST",
       url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
 
     const { stopId } = (await app.inject({
@@ -734,7 +734,7 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       method: "POST",
       url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
 
     const { stopId: stop1 } = (await app.inject({
@@ -810,7 +810,7 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       method: "POST",
       url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
     const { stopId } = (await app.inject({
       method: "POST",
@@ -1071,7 +1071,7 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       method: "POST",
       url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
     const { stopId } = (await app.inject({
       method: "POST",
@@ -1187,7 +1187,7 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       method: "POST",
       url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-f19-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     });
     expect(shiftRes.statusCode, shiftRes.body).toBe(200);
     const { shiftId } = shiftRes.json() as { shiftId: string };
@@ -1480,7 +1480,7 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
       method: "POST",
       url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
     const { stopId } = (await app.inject({
       method: "POST",

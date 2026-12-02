@@ -19,7 +19,7 @@ import {
   serviceWindows,
 } from "../../src/db/schema.js";
 import { buildApp } from "../../src/api/server.js";
-import { seedAddress, seedDeliveryWindow, seedWindow } from "../fixtures.js";
+import { fixtureUtcDate, seedAddress, seedDeliveryWindow, seedWindow } from "../fixtures.js";
 import { login, seedInvoice, seedOrder, seedPartner, seedTenant, uniquePhone } from "../api/_fixtures.js";
 
 function cookieHeader(cookie: string, extra: Record<string, string> = {}) {
@@ -155,7 +155,7 @@ describe("Adversarial business & security edge cases", () => {
     const { shiftId: shiftA } = (await app.inject({
       method: "POST", url: "/api/v1/courier/shifts",
       headers: cookieHeader(courierA.cookie, { "idempotency-key": `shA-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
 
     const { stopId: stop1 } = (await app.inject({
@@ -227,7 +227,7 @@ describe("Adversarial business & security edge cases", () => {
     const { shiftId: shiftB } = (await app.inject({
       method: "POST", url: "/api/v1/courier/shifts",
       headers: cookieHeader(courierB.cookie, { "idempotency-key": `shB-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
     const { stopId: stopB } = (await app.inject({
       method: "POST", url: "/api/v1/dispatch/pickups/assign",
@@ -282,7 +282,7 @@ describe("Adversarial business & security edge cases", () => {
     const { shiftId } = (await app.inject({
       method: "POST", url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
     const { stopId } = (await app.inject({
       method: "POST", url: "/api/v1/dispatch/deliveries",
@@ -477,7 +477,7 @@ describe("Adversarial business & security edge cases", () => {
     const { shiftId } = (await app.inject({
       method: "POST", url: "/api/v1/courier/shifts",
       headers: cookieHeader(courier.cookie, { "idempotency-key": `sh-${randomUUID()}` }),
-      payload: { startsAt: "2026-12-01T08:00:00.000Z", endsAt: "2026-12-02T20:00:00.000Z" },
+      payload: { startsAt: fixtureUtcDate(1, 8, 0).toISOString(), endsAt: fixtureUtcDate(2, 20, 0).toISOString() },
     })).json() as { shiftId: string };
 
     // Case 1: Broken seal reported before receipt -> receipt rejected with 409 AND durable custody_discrepancies row written

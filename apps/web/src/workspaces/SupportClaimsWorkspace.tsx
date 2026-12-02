@@ -313,7 +313,22 @@ const DRAFT_STATUS_TONES: Record<SupportDraftStatus, BadgeTone> = {
   error: "danger",
 };
 
-export function SupportClaimsWorkspace({ notify, roles }: { notify: NotifyFn; roles: string[] }) {
+// Per-identity draft controller registry keyed by `${organizationId}:${userId}` so remounting
+// SupportClaimsWorkspace for the same operator re-attaches to the same serialized write queue
+// while switching users or tenants never inherits another operator's local drafts or fires
+// cookie-authenticated writes under a different logged-in session (LND-PRE-07).
+const sharedSupportDraftControllers = new Map<string, SupportDraftController>();
+let activeSupportActorScope: string | null = null;
+
+export function SupportClaimsWorkspace({
+  notify,
+  roles,
+  actorScope,
+}: {
+  notify: NotifyFn;
+  roles: string[];
+  actorScope?: string;
+}) {
   const tabsId = useId();
   const [activeSection, setActiveSection] = useUrlState<string>("section", "search");
 
@@ -402,17 +417,43 @@ export function SupportClaimsWorkspace({ notify, roles }: { notify: NotifyFn; ro
    */
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
+  const mountedRef = useRef(true);
   const draftControllerRef = useRef<SupportDraftController | null>(null);
+  const draftControllerScopeRef = useRef<string | undefined>(actorScope);
+  if (actorScope && activeSupportActorScope !== actorScope) {
+    activeSupportActorScope = actorScope;
+  }
   const getDraftController = useCallback(() => {
-    if (!draftControllerRef.current) {
+    if (draftControllerRef.current && draftControllerScopeRef.current === actorScope) {
+      return draftControllerRef.current;
+    }
+    draftControllerScopeRef.current = actorScope;
+    const scopedApi: typeof api = (path, options) => {
+      if (actorScope && activeSupportActorScope && activeSupportActorScope !== actorScope) {
+        return Promise.reject(new Error("ACTOR_SCOPE_CHANGED"));
+      }
+      return api(path, options);
+    };
+    if (actorScope) {
+      let scoped = sharedSupportDraftControllers.get(actorScope);
+      if (!scoped) {
+        scoped = createSupportDraftController({
+          api: scopedApi,
+          formatError,
+          onError: message => notifyRef.current({ kind: "error", text: message }),
+        });
+        sharedSupportDraftControllers.set(actorScope, scoped);
+      }
+      draftControllerRef.current = scoped;
+    } else {
       draftControllerRef.current = createSupportDraftController({
-        api,
+        api: scopedApi,
         formatError,
         onError: message => notifyRef.current({ kind: "error", text: message }),
       });
     }
     return draftControllerRef.current;
-  }, []);
+  }, [actorScope]);
   const [draftSnap, setDraftSnap] = useState<SupportDraftSnapshot>({
     threadId: null,
     status: "clean",
@@ -424,10 +465,13 @@ export function SupportClaimsWorkspace({ notify, roles }: { notify: NotifyFn; ro
   });
 
   useEffect(() => {
+    mountedRef.current = true;
     const controller = getDraftController();
+    controller.reattach(message => notifyRef.current({ kind: "error", text: message }));
     setDraftSnap(controller.getSnapshot());
     const unsubscribe = controller.subscribe(setDraftSnap);
     return () => {
+      mountedRef.current = false;
       unsubscribe();
       controller.dispose();
       if (draftControllerRef.current === controller) {
@@ -847,18 +891,21 @@ export function SupportClaimsWorkspace({ notify, roles }: { notify: NotifyFn; ro
       });
       // The sent answer is no longer a draft: the controller drops it on the server, but only
       // the revision that was really sent — a newer text stays in the box and is saved.
+      // Must run even if the workspace unmounted while the POST was in flight (LND-PRE-07).
       draftController.markSent(targetThreadId, capturedRevision);
+      if (!mountedRef.current) return;
       notify({ kind: "ok", text: "Сообщение отправлено клиенту" });
       await loadThreads();
+      if (!mountedRef.current) return;
       // The operator may have opened another thread while the message was on its way: the
       // refresh must not take the selection away from it.
       if (selectedThreadIdRef.current === targetThreadId) {
         await loadThreadDetail(targetThreadId);
       }
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setSendingReply(false);
+      if (mountedRef.current) setSendingReply(false);
     }
   }
 

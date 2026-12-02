@@ -9,7 +9,7 @@ import {
 } from "../../src/db/schema.js";
 import { openClaim } from "../../src/services/claims.js";
 import { exportMyPrivacyData, registerEvidence, uploadEvidence } from "../../src/services/workspace.js";
-import { makePrincipal, seedCatalog, seedDeliveryWindow, seedUser, seedWindow } from "../fixtures.js";
+import { fixtureUtcDate, makePrincipal, seedCatalog, seedDeliveryWindow, seedUser, seedWindow } from "../fixtures.js";
 import { seedFullOrder } from "../operations-fixtures.js";
 
 const rid = () => randomUUID();
@@ -176,8 +176,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 4 Track 3: Customer Quotes
       organizationId: seed.organizationId,
       buildingId: seed.buildingId,
       kind: "pickup",
-      startsAt: new Date("2026-12-01T14:00:00.000Z"),
-      endsAt: new Date("2026-12-01T16:00:00.000Z"),
+      startsAt: fixtureUtcDate(1, 14, 0),
+      endsAt: fixtureUtcDate(1, 16, 0),
       capacityOrders: 0,
       feeKopeks: 0,
     }).returning();

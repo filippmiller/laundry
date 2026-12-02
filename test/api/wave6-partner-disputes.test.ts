@@ -7,7 +7,7 @@ import {
   courierShifts, orders, outboxEvents, partnerCreditNotes, partnerDisputes, partnerInvoiceLines, partnerInvoices,
   partnerPayouts, partnerServiceAccruals, routes, routeStops, serviceWindows, slotReservations,
 } from "../../src/db/schema.js";
-import { makePrincipal, seedAddress, seedCatalog, seedDeliveryWindow, seedUser, seedWindow } from "../fixtures.js";
+import { fixtureUtcDate, makePrincipal, seedAddress, seedCatalog, seedDeliveryWindow, seedUser, seedWindow } from "../fixtures.js";
 import { seedFullOrder, seedPartner, seedSeal } from "../operations-fixtures.js";
 import { createQuote } from "../../src/services/quotes.js";
 import { createOrder, scheduleOrder } from "../../src/services/orders.js";
@@ -93,15 +93,15 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 6: partner disputes, partn
       organizationId: seed.organizationId,
       courierId,
       state: "active",
-      startsAt: new Date("2026-12-01T08:00:00Z"),
-      endsAt: new Date("2026-12-02T20:00:00Z"),
+      startsAt: fixtureUtcDate(1, 8, 0),
+      endsAt: fixtureUtcDate(2, 20, 0),
     }).returning();
     const [route] = await db.insert(routes).values({
       organizationId: seed.organizationId,
       shiftId: shift.id,
       kind: "pickup",
-      plannedStart: new Date("2026-12-01T10:00:00Z"),
-      plannedEnd: new Date("2026-12-01T12:00:00Z"),
+      plannedStart: fixtureUtcDate(1, 10, 0),
+      plannedEnd: fixtureUtcDate(1, 12, 0),
     }).returning();
     await db.insert(routeStops).values({
       organizationId: seed.organizationId,

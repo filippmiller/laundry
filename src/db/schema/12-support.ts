@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { pgTable, uuid, text, bigint, integer, timestamp, jsonb, uniqueIndex, index } from "drizzle-orm/pg-core";
 import { organizations, users } from "./01-identity.js";
 import { orders } from "./04-orders.js";
@@ -64,8 +65,8 @@ export const supportMessages = pgTable("support_messages", {
 /**
  * A support reply that has not been sent yet.
  *
- * The draft belongs to its author: one draft per (thread, author), visible only to that author,
- * and it survives the closing of the thread so a half-written answer is not lost.
+ * The draft belongs to its author: one draft per (thread, author), visible only to that author.
+ * Closing a thread clears all pending drafts for that thread, and saving a draft on a closed thread is rejected.
  */
 export const supportMessageDrafts = pgTable("support_message_drafts", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -122,7 +123,12 @@ export const outboxEvents = pgTable("outbox_events", {
   error: text("error"),
   availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-}, t => [index("outbox_pending_idx").on(t.state, t.availableAt)]);
+}, t => [
+  index("outbox_pending_idx").on(t.state, t.availableAt),
+  index("outbox_order_activity_idx")
+    .on(t.organizationId, t.aggregateId, t.createdAt.desc())
+    .where(sql`${t.aggregateType} = 'order' AND ${t.eventType} NOT IN ('order.escalated', 'order.escalation_resolved')`),
+]);
 
 export const idempotencyRecords = pgTable("idempotency_records", {
   id: uuid("id").primaryKey().defaultRandom(),

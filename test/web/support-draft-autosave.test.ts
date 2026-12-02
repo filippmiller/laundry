@@ -491,4 +491,51 @@ describe("LND-R5-01 and LND-R5-02: the send confirmation and the draft writes", 
     expect(source).toContain("markSent(targetThreadId, capturedRevision)");
     expect(source).toContain("discardDraft(targetThreadId)");
   });
+
+  it("LND-PRE-07: dispose() flushes pending debounced PUT instead of losing the edit", async () => {
+    const server = draftServer();
+    server.release();
+    const onError = vi.fn();
+    const controller = createSupportDraftController({ api: server.api, formatError, onError });
+
+    await controller.openThread("thread-pre07-put");
+    controller.setBody("Несохранённая правка перед уходом");
+    // Unmount before 800ms debounce fires
+    controller.dispose();
+    await flush();
+
+    expect(server.calls.filter(call => call.method === "PUT")).toHaveLength(1);
+    expect(server.getStored("thread-pre07-put")?.body).toBe("Несохранённая правка перед уходом");
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("LND-PRE-07: dispose() during in-flight send still lets late markSent() delete the server draft", async () => {
+    const server = draftServer();
+    server.release();
+    const controller = createSupportDraftController({ api: server.api, formatError });
+
+    await controller.openThread("thread-pre07-sent");
+    controller.setBody("Отправляемый ответ");
+    await vi.advanceTimersByTimeAsync(800);
+    await flush();
+    expect(server.getStored("thread-pre07-sent")?.body).toBe("Отправляемый ответ");
+
+    const capturedRevision = controller.getSnapshot().revision;
+    // Operator navigates away while POST /messages is in flight
+    controller.dispose();
+    // POST /messages succeeds after unmount and calls markSent
+    controller.markSent("thread-pre07-sent", capturedRevision);
+    await flush();
+
+    expect(server.calls.filter(call => call.method === "DELETE")).toHaveLength(1);
+    expect(server.getStored("thread-pre07-sent")).toBeNull();
+
+    // Remounting reattaches cleanly to the same controller
+    const snapshots: string[] = [];
+    controller.reattach();
+    controller.subscribe(snap => snapshots.push(snap.body));
+    await controller.openThread("thread-pre07-sent");
+    expect(controller.getSnapshot().body).toBe("");
+    expect(controller.getSnapshot().status).toBe("clean");
+  });
 });

@@ -7,7 +7,7 @@ import {
   containers, courierShifts, documentVersions, evidenceAssets, evidenceLegalHolds,
   garmentEvidence, orders, outboxEvents, serviceWindows, slotReservations, users,
 } from "../src/db/schema.js";
-import { makePrincipal, seedAddress, seedCatalog, seedDeliveryWindow, seedUser, seedWindow } from "./fixtures.js";
+import { fixtureUtcDate, makePrincipal, seedAddress, seedCatalog, seedDeliveryWindow, seedUser, seedWindow } from "./fixtures.js";
 import { seedEvidence, seedFullOrder, seedPartnerForOrder, seedSeal } from "./operations-fixtures.js";
 import { createQuote } from "../src/services/quotes.js";
 import { cancelOrder, createOrder, loadOrderView, rescheduleOrder, scheduleOrder } from "../src/services/orders.js";
@@ -531,8 +531,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Track 2B: Orders, Intake, Capac
       organizationId: f.organizationId,
       courierId: courierBSession.userId,
       state: "active",
-      startsAt: new Date("2026-12-01T09:00:00Z"),
-      endsAt: new Date("2026-12-01T18:00:00Z"),
+      startsAt: fixtureUtcDate(1, 9, 0),
+      endsAt: fixtureUtcDate(1, 18, 0),
     }).returning();
 
     await assignPickup(db, f.dispatcher, {

@@ -227,34 +227,61 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
   const [adminSessionId, setAdminSessionId] = useState("");
   const [adminSessionReason, setAdminSessionReason] = useState("");
 
-  const membersReqRef = useRef(0);
+  const [membersRefreshing, setMembersRefreshing] = useState(false);
+  const membersGenRef = useRef<RequestGeneration | null>(null);
+  if (membersGenRef.current === null) membersGenRef.current = createRequestGeneration();
+  const membersGen = membersGenRef.current;
+  const membersFreshInFlightRef = useRef(false);
+  const membersCursorQueryRef = useRef("");
+  const mountedRef = useRef(true);
 
-  const loadMembers = useCallback(async (queryText: string) => {
-    const reqId = ++membersReqRef.current;
+  const loadMembers = useCallback(async (queryText: string): Promise<{ applied: boolean }> => {
+    const token = membersGen.beginFresh();
+    membersFreshInFlightRef.current = true;
+    setMembersRefreshing(true);
     setMembersLoadingMore(false);
+    if (queryText !== membersCursorQueryRef.current) {
+      // Never allow a failed refresh for a new query to reuse the previous query's cursor.
+      setMembersNextCursor(null);
+      setMembersHasMore(false);
+    }
     try {
       const page = await fetchMembersPage({ query: queryText });
-      if (membersReqRef.current !== reqId) return;
+      if (!membersGen.isCurrent(token) || !mountedRef.current) return { applied: false };
+      membersCursorQueryRef.current = queryText;
       setMembers(page.items);
       setMembersTotalCount(page.totalCount);
       setMembersNextCursor(page.nextCursor);
       setMembersHasMore(page.hasMore);
       setMembersLoadError(null);
+      return { applied: true };
     } catch (err) {
-      if (membersReqRef.current !== reqId) return;
+      if (!membersGen.isCurrent(token) || !mountedRef.current) return { applied: false };
       const msg = formatError(err);
       setMembersLoadError(msg);
       throw err;
+    } finally {
+      if (membersGen.isCurrent(token)) {
+        membersFreshInFlightRef.current = false;
+        if (mountedRef.current) setMembersRefreshing(false);
+      }
     }
-  }, []);
+  }, [membersGen]);
 
   const loadMoreMembers = useCallback(async () => {
-    if (!membersNextCursor) return;
-    const reqId = ++membersReqRef.current;
+    if (
+      !membersNextCursor ||
+      membersLoadingMore ||
+      membersFreshInFlightRef.current ||
+      membersCursorQueryRef.current !== appliedMembersSearch
+    ) {
+      return;
+    }
+    const token = membersGen.beginAppend();
     setMembersLoadingMore(true);
     try {
       const page = await fetchMembersPage({ cursor: membersNextCursor, query: appliedMembersSearch });
-      if (membersReqRef.current !== reqId) return;
+      if (!membersGen.isCurrent(token) || !mountedRef.current) return;
       setMembers((prev) => {
         const seen = new Set(prev.map((m) => getMemberRowKey(m)));
         const appended = page.items.filter((m) => !seen.has(getMemberRowKey(m)));
@@ -265,14 +292,14 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
       setMembersHasMore(page.hasMore);
       setMembersLoadError(null);
     } catch (err) {
-      if (membersReqRef.current !== reqId) return;
+      if (!membersGen.isCurrent(token) || !mountedRef.current) return;
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      if (membersReqRef.current === reqId) {
+      if (membersGen.isCurrent(token) && mountedRef.current) {
         setMembersLoadingMore(false);
       }
     }
-  }, [membersNextCursor, appliedMembersSearch, notify]);
+  }, [membersGen, membersNextCursor, membersLoadingMore, appliedMembersSearch, notify]);
 
   const loadAllGenRef = useRef<RequestGeneration | null>(null);
   if (loadAllGenRef.current === null) loadAllGenRef.current = createRequestGeneration();
@@ -349,6 +376,15 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
       notify({ kind: "error", text: formatError(err) });
     }
   };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadAllGen.invalidate();
+      membersGen.invalidate();
+    };
+  }, [loadAllGen, membersGen]);
 
   useEffect(() => {
     void loadAll();
@@ -748,7 +784,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
             type="submit"
             variant="secondary"
             size="sm"
-            disabled={loading || busy}
+            disabled={loading || membersRefreshing || busy}
             leadingIcon={<Search size={14} aria-hidden="true" />}
           >
             Найти
@@ -798,7 +834,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={loading || membersLoadingMore || busy}
+                  disabled={loading || membersRefreshing || membersLoadingMore || busy}
                   onClick={() => void loadMoreMembers()}
                 >
                   {membersLoadingMore ? "Загрузка…" : "Загрузить ещё"}

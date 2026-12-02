@@ -5,6 +5,26 @@ import {
 } from "../src/db/schema.js";
 import type { Principal, Role } from "../src/core/context.js";
 
+/**
+ * Single clock anchor captured once per test-runner process so related pickup, delivery,
+ * shift, route, and hold fixtures never split across a UTC midnight boundary and never expire
+ * as calendar time advances (LND-PRE-01).
+ */
+const TEST_CLOCK_ANCHOR = new Date();
+const ANCHOR_UTC_YEAR = TEST_CLOCK_ANCHOR.getUTCFullYear();
+const ANCHOR_UTC_MONTH = TEST_CLOCK_ANCHOR.getUTCMonth();
+const ANCHOR_UTC_DAY = TEST_CLOCK_ANCHOR.getUTCDate();
+
+/** Returns a UTC Date offset by `offsetDays` from the process clock anchor's UTC date. */
+export function fixtureUtcDate(offsetDays: number, hour: number, minute = 0, second = 0): Date {
+  return new Date(Date.UTC(ANCHOR_UTC_YEAR, ANCHOR_UTC_MONTH, ANCHOR_UTC_DAY + offsetDays, hour, minute, second, 0));
+}
+
+export const DEFAULT_PICKUP_STARTS_AT = fixtureUtcDate(1, 10, 0);
+export const DEFAULT_PICKUP_ENDS_AT = fixtureUtcDate(1, 12, 0);
+export const DEFAULT_DELIVERY_STARTS_AT = fixtureUtcDate(2, 10, 0);
+export const DEFAULT_DELIVERY_ENDS_AT = fixtureUtcDate(2, 12, 0);
+
 export function makePrincipal(
   organizationId: string,
   userId: string,
@@ -91,8 +111,8 @@ export async function seedWindow(
     organizationId: org.id,
     buildingId: building.id,
     kind: "pickup",
-    startsAt: options.startsAt ?? new Date("2026-12-01T10:00:00.000Z"),
-    endsAt: options.endsAt ?? new Date("2026-12-01T12:00:00.000Z"),
+    startsAt: options.startsAt ?? DEFAULT_PICKUP_STARTS_AT,
+    endsAt: options.endsAt ?? DEFAULT_PICKUP_ENDS_AT,
     capacityOrders: options.capacity ?? 1,
     feeKopeks: options.feeKopeks ?? 0,
   }).returning();
@@ -102,13 +122,18 @@ export async function seedWindow(
   };
 }
 
-export async function seedDeliveryWindow(db: Db, seed: { organizationId: string; buildingId: string }, capacity = 5) {
+export async function seedDeliveryWindow(
+  db: Db,
+  seed: { organizationId: string; buildingId: string },
+  capacity = 5,
+  options: { startsAt?: Date; endsAt?: Date } = {},
+) {
   const [window] = await db.insert(serviceWindows).values({
     organizationId: seed.organizationId,
     buildingId: seed.buildingId,
     kind: "delivery",
-    startsAt: new Date("2026-12-02T10:00:00.000Z"),
-    endsAt: new Date("2026-12-02T12:00:00.000Z"),
+    startsAt: options.startsAt ?? DEFAULT_DELIVERY_STARTS_AT,
+    endsAt: options.endsAt ?? DEFAULT_DELIVERY_ENDS_AT,
     capacityOrders: capacity,
   }).returning();
   return window.id;

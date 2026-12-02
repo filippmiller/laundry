@@ -75,7 +75,7 @@ export function Router({
   navGen = 0,
   onWorkspaceMounted,
 }: {
-  me: { roles: string[] };
+  me: { roles: string[]; organizationId?: string; userId?: string };
   demo: DemoConfig | null;
   setNotice: (notice: Notice) => void;
   activeWorkspace: WorkspaceKey | null;
@@ -97,7 +97,13 @@ export function Router({
       case "finance":
         return <FinanceWorkspace demo={demo} notify={setNotice} roles={me.roles} />;
       case "support":
-        return <SupportClaimsWorkspace notify={setNotice} roles={me.roles} />;
+        return (
+          <SupportClaimsWorkspace
+            notify={setNotice}
+            roles={me.roles}
+            actorScope={me.organizationId && me.userId ? `${me.organizationId}:${me.userId}` : undefined}
+          />
+        );
       default:
         return null;
     }
