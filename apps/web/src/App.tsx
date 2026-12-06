@@ -19,6 +19,8 @@ import {
 } from "./scroll-restoration";
 import { Shell } from "./components/Shell";
 import { Router } from "./components/Router";
+import { abortActiveEvidenceUploads, setActiveEvidenceActorKey } from "./components/evidence-offline-queue";
+import { resetEvidenceUploadStore } from "./components/evidence-upload-store";
 import { Button } from "./components/ui";
 import { AuthLanding } from "./workspaces/AuthLanding";
 import { WORKSPACES, workspacesForRoles, type WorkspaceKey } from "./workspaces/registry";
@@ -30,6 +32,10 @@ export function workspaceFromHash(hash: string): WorkspaceKey | null {
   const key = hash.slice(2).split(/[/?#]/)[0];
   const match = WORKSPACES.find(ws => ws.key === key);
   return match ? match.key : null;
+}
+
+function actorKeyFor(actor: Me | null | undefined): string | undefined {
+  return actor ? `${actor.organizationId}:${actor.userId}` : undefined;
 }
 
 function App() {
@@ -121,7 +127,11 @@ function App() {
   // The server states whether the isolated preview is enabled and whether it enforces an access
   // key. The landing page used to guess it from the presence of demo data, so the key field never
   // appeared on a deployment that accepted any key.
-  const [previewConfig, setPreviewConfig] = useState({ previewEnabled: false, requiresPreviewKey: false });
+  const [previewConfig, setPreviewConfig] = useState({
+    previewEnabled: false,
+    requiresPreviewKey: false,
+    previewUnlocked: false,
+  });
 
   async function attemptServerLogout(): Promise<boolean> {
     setLogoutRetrying(true);
@@ -161,14 +171,22 @@ function App() {
         });
       });
 
-    api<{ previewEnabled: boolean; requiresPreviewKey: boolean }>("/preview/config")
+    api<{ previewEnabled: boolean; requiresPreviewKey: boolean; previewUnlocked?: boolean }>("/preview/config")
       .then(config => {
-        if (!cancelled) setPreviewConfig(config);
+        if (!cancelled) {
+          setPreviewConfig({
+            previewEnabled: config.previewEnabled,
+            requiresPreviewKey: config.requiresPreviewKey,
+            previewUnlocked: Boolean(config.previewUnlocked),
+          });
+        }
       })
       .catch(() => {
         // Without the server's answer the key field stays hidden: showing it on a deployment that
         // does not enforce a key would be the very false promise this change removes.
-        if (!cancelled) setPreviewConfig({ previewEnabled: false, requiresPreviewKey: false });
+        if (!cancelled) {
+          setPreviewConfig({ previewEnabled: false, requiresPreviewKey: false, previewUnlocked: false });
+        }
       });
 
     async function bootstrapSession() {
@@ -182,6 +200,7 @@ function App() {
           text: "Выход не завершён: сервер недоступен. Повторите выход.",
         });
       }
+      setActiveEvidenceActorKey(actorKeyFor(result.me));
       if (result.me) setMe(result.me);
       bootingRef.current = false;
       setBooting(false);
@@ -743,7 +762,12 @@ function App() {
     activateWorkspace(key);
   }
 
+  useEffect(() => {
+    setActiveEvidenceActorKey(actorKeyFor(me));
+  }, [me]);
+
   function handleAuthenticated(nextMe: Me, roleHint?: string) {
+    setActiveEvidenceActorKey(actorKeyFor(nextMe));
     setPendingLogoutStorage(false);
     setPendingLogout(false);
     setLogoutError(null);
@@ -764,6 +788,9 @@ function App() {
   }
 
   async function logout() {
+    abortActiveEvidenceUploads();
+    setActiveEvidenceActorKey(undefined);
+    resetEvidenceUploadStore();
     setPendingLogoutStorage(true);
     setPendingLogout(true);
     setLogoutError(null);
@@ -826,6 +853,7 @@ function App() {
               // exists only when the server says a key is actually enforced.
               previewEnabled: Boolean(demo) || previewConfig.previewEnabled,
               requiresPreviewKey: previewConfig.requiresPreviewKey,
+              previewUnlocked: previewConfig.previewUnlocked,
             }}
             onAuthenticated={handleAuthenticated}
             notify={setNotice}

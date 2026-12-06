@@ -745,20 +745,21 @@ describe("Adversarial business & security edge cases", () => {
     // Concurrent cancel vs reschedule on the same scheduled order: at most one wins, never both
     const raceTenant = await seedTenant(db);
     const raceDel1 = await seedDeliveryWindow(db, raceTenant, 4);
+    const raceNow = Date.now();
     const [racePick2] = await db.insert(serviceWindows).values({
       organizationId: raceTenant.organizationId,
       buildingId: raceTenant.buildingId,
       kind: "pickup",
-      startsAt: new Date("2026-12-05T10:00:00.000Z"),
-      endsAt: new Date("2026-12-05T12:00:00.000Z"),
+      startsAt: new Date(raceNow + 24 * 3600_000),
+      endsAt: new Date(raceNow + 26 * 3600_000),
       capacityOrders: 4,
     }).returning();
     const [raceDel2] = await db.insert(serviceWindows).values({
       organizationId: raceTenant.organizationId,
       buildingId: raceTenant.buildingId,
       kind: "delivery",
-      startsAt: new Date("2026-12-06T10:00:00.000Z"),
-      endsAt: new Date("2026-12-06T12:00:00.000Z"),
+      startsAt: new Date(raceNow + 48 * 3600_000),
+      endsAt: new Date(raceNow + 50 * 3600_000),
       capacityOrders: 4,
     }).returning();
     const raceCust = await login(app, { organizationId: raceTenant.organizationId, phone: raceTenant.phone, roles: ["customer"] });
@@ -768,16 +769,20 @@ describe("Adversarial business & security edge cases", () => {
       serviceId: raceTenant.catalog.serviceId, tariffVersionId: raceTenant.catalog.tariffVersionId,
       termsVersion: raceTenant.catalog.termsVersion, customerCookie: raceCust.cookie,
     });
-    const np = (await app.inject({
+    const npRes = await app.inject({
       method: "POST", url: "/api/v1/slots/holds",
       headers: cookieHeader(raceCust.cookie, { "idempotency-key": `rnp-${randomUUID()}` }),
       payload: { windowId: racePick2.id, ttlMinutes: 10 },
-    })).json() as { reservationId: string };
-    const nd = (await app.inject({
+    });
+    expect([200, 201]).toContain(npRes.statusCode);
+    const np = npRes.json() as { reservationId: string };
+    const ndRes = await app.inject({
       method: "POST", url: "/api/v1/slots/holds",
       headers: cookieHeader(raceCust.cookie, { "idempotency-key": `rnd-${randomUUID()}` }),
       payload: { windowId: raceDel2.id, ttlMinutes: 10 },
-    })).json() as { reservationId: string };
+    });
+    expect([200, 201]).toContain(ndRes.statusCode);
+    const nd = ndRes.json() as { reservationId: string };
 
     const [cancelRace, reschedRace] = await Promise.all([
       app.inject({

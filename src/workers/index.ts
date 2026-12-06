@@ -137,6 +137,33 @@ export function recordCycleFailure(
   return heartbeat;
 }
 
+/**
+ * Records the outcome of a finished cycle: if any per-org or global stage errored, records a
+ * failure without renewing `lastSuccessAt` so persistent errors are never masked as healthy.
+ */
+export function recordCycleOutcome(
+  summary: WorkerCycleSummary,
+  now: Date = new Date(),
+  filePath: string = heartbeatFilePath(),
+): { ok: true; heartbeat: WorkerHeartbeat } | { ok: false; error: Error; heartbeat: WorkerHeartbeat } {
+  const orgErrors = summary.orgErrors ?? 0;
+  const globalStageErrors = summary.globalStageErrors ?? 0;
+  if (orgErrors > 0 || globalStageErrors > 0) {
+    const error = new Error(
+      `worker cycle completed with ${orgErrors} org error(s) and ${globalStageErrors} global stage error(s)`,
+    );
+    return {
+      ok: false,
+      error,
+      heartbeat: recordCycleFailure(error, now, filePath),
+    };
+  }
+  return {
+    ok: true,
+    heartbeat: recordCycleSuccess(summary, now, filePath),
+  };
+}
+
 export async function runOnceWithDb(db: Db) {
   const summary = {
     organizations: 0, expired: 0, mismatches: 0, pendingOutbox: 0,
@@ -144,37 +171,68 @@ export async function runOnceWithDb(db: Db) {
     outboxProcessed: 0, outboxFailed: 0, outboxDeadLettered: 0, outboxRequeued: 0,
     evidenceExpired: 0,
     refundsCompleted: 0, refundsErrored: 0,
+    orgErrors: 0, globalStageErrors: 0,
   };
   const orgs = await db.select().from(organizations);
   summary.organizations = orgs.length;
   for (const org of orgs) {
-    const principal = await ensureSystemPrincipal(db, org.id);
-    const swept = await expireDueHolds(db, { principal, limit: 200 });
-    summary.expired += swept.expired;
-    const refunded = await processPendingRefunds(db, principal, { limit: 100 });
-    summary.refundsCompleted += refunded.completed;
-    summary.refundsErrored += refunded.errored;
-    const mismatches = await reconcileCapacity(db, org.id);
-    summary.mismatches += mismatches.length;
-    const pending = await db.execute(sql`
-      SELECT count(*)::int AS count FROM outbox_events
-      WHERE organization_id = ${org.id} AND state = 'pending'
-    `);
-    summary.pendingOutbox += Number((pending.rows as unknown as Array<{ count: number }>)[0]?.count ?? 0);
+    try {
+      const principal = await ensureSystemPrincipal(db, org.id);
+      const swept = await expireDueHolds(db, { principal, limit: 200 });
+      summary.expired += swept.expired;
+      const refunded = await processPendingRefunds(db, principal, { limit: 100 });
+      summary.refundsCompleted += refunded.completed;
+      summary.refundsErrored += refunded.errored;
+      const mismatches = await reconcileCapacity(db, org.id);
+      summary.mismatches += mismatches.length;
+      const pending = await db.execute(sql`
+        SELECT count(*)::int AS count FROM outbox_events
+        WHERE organization_id = ${org.id} AND state = 'pending'
+      `);
+      summary.pendingOutbox += Number((pending.rows as unknown as Array<{ count: number }>)[0]?.count ?? 0);
+    } catch (error) {
+      summary.orgErrors += 1;
+      console.error(`worker cycle org stage failed for organization ${org.id}`, error);
+    }
   }
-  const outboxRequeued = await requeueFailedOutboxEvents(db, { onlyDue: true });
-  summary.outboxRequeued = outboxRequeued.requeued;
-  const outbox = await processOutbox(db);
-  summary.outboxProcessed = outbox.processed;
-  summary.outboxFailed = outbox.failed;
-  summary.outboxDeadLettered = outbox.deadLettered;
-  const requeued = await requeueFailedPaymentEvents(db);
-  summary.inboxRequeued = requeued.requeued;
-  const inbox = await processPaymentInbox(db);
-  summary.inboxProcessed = inbox.processed;
-  summary.inboxFailed = inbox.failed;
-  const retention = await runEvidenceRetentionSweep(db);
-  summary.evidenceExpired = retention.expired;
+  try {
+    const outboxRequeued = await requeueFailedOutboxEvents(db, { onlyDue: true });
+    summary.outboxRequeued = outboxRequeued.requeued;
+  } catch (error) {
+    summary.globalStageErrors += 1;
+    console.error("worker cycle global stage requeueFailedOutboxEvents failed", error);
+  }
+  try {
+    const outbox = await processOutbox(db);
+    summary.outboxProcessed = outbox.processed;
+    summary.outboxFailed = outbox.failed;
+    summary.outboxDeadLettered = outbox.deadLettered;
+  } catch (error) {
+    summary.globalStageErrors += 1;
+    console.error("worker cycle global stage processOutbox failed", error);
+  }
+  try {
+    const requeued = await requeueFailedPaymentEvents(db);
+    summary.inboxRequeued = requeued.requeued;
+  } catch (error) {
+    summary.globalStageErrors += 1;
+    console.error("worker cycle global stage requeueFailedPaymentEvents failed", error);
+  }
+  try {
+    const inbox = await processPaymentInbox(db);
+    summary.inboxProcessed = inbox.processed;
+    summary.inboxFailed = inbox.failed;
+  } catch (error) {
+    summary.globalStageErrors += 1;
+    console.error("worker cycle global stage processPaymentInbox failed", error);
+  }
+  try {
+    const retention = await runEvidenceRetentionSweep(db);
+    summary.evidenceExpired = retention.expired;
+  } catch (error) {
+    summary.globalStageErrors += 1;
+    console.error("worker cycle global stage runEvidenceRetentionSweep failed", error);
+  }
   return summary;
 }
 
@@ -207,7 +265,11 @@ if (invokedDirectly) {
   if (process.argv.includes("--once")) {
     runOnce().then(summary => {
       console.log("worker cycle", JSON.stringify(summary));
-      recordCycleSuccess(summary);
+      const outcome = recordCycleOutcome(summary);
+      if (!outcome.ok) {
+        console.error("worker cycle failed", outcome.error);
+        process.exitCode = 1;
+      }
     }, error => {
       console.error(error);
       recordCycleFailure(error);
@@ -225,9 +287,12 @@ if (invokedDirectly) {
       try {
         const result = await runOnceWithDb(db);
         console.log("worker cycle", JSON.stringify(result));
-        // Only a finished cycle refreshes the heartbeat: this is the signal the deployment's
-        // healthcheck reads to decide whether the worker is alive and cycling.
-        recordCycleSuccess(result);
+        // Only a clean finished cycle refreshes the heartbeat: this is the signal the
+        // deployment's healthcheck reads to decide whether the worker is alive and cycling.
+        const outcome = recordCycleOutcome(result);
+        if (!outcome.ok) {
+          console.error("worker cycle failed", outcome.error);
+        }
       } catch (error) {
         console.error("worker cycle failed", error);
         // The failure is recorded, but the success timestamp stays where it was, so a worker

@@ -3,13 +3,14 @@
 ## Shape
 Modular monolith in TypeScript. PostgreSQL 16+ is the only transactional source of truth. External systems are adapters and never mutate custody or finance tables directly.
 
-- `src/db/schema/*` — Drizzle tables in migration-group order; `drizzle/0000…0012` checked-in SQL, including database-level append-only and balance guards.
+- `src/db/schema/*` — **86 Drizzle tables across 15 schema files** (`01-identity.ts`–`15-escalations.ts` + `enums.ts`); **32 checked-in SQL migrations (`drizzle/0000`…`0031`)**, including database-level append-only, legal-hold, and balance guards.
 - `src/core` — context/RBAC, errors, idempotency spine, event/audit emission.
 - `src/domain` — pure rules: kopeks, pricing, order transitions, slot capacity saga.
 - `src/services` — transactional use cases for catalog, quotes, orders, intake, partner processing, delivery, claims, finance, auth, seed.
-- `src/api` — Fastify HTTP surface with Zod-validated DTOs and a generated OpenAPI 3.1 document.
+- `src/api` — Fastify HTTP surface (**140 mounted routes** under `/api/v1`) with Zod-validated DTOs and a generated OpenAPI 3.1 document (`GET /api/v1/openapi.json`).
 - `src/workers` — expiry sweep and capacity reconciliation; outbox remains pending until real adapters are approved.
-- `apps/web` — React SPA: customer order flow, courier PWA-style intake, ops/finance summary.
+- `apps/web` — React 19 SPA: customer order flow, courier PWA-style intake with actor-scoped offline queues, partner/dispatcher/support/finance/admin workspaces.
+- `test/` & `.github/workflows/ci.yml` — **92+ test files** and CI `quality` + `smoke` jobs against PostgreSQL 16.
 
 ## Non-negotiable invariants enforced in code or SQL
 1. Tenant and partner scope comes from the server session; request JSON is never trusted for organization identity.

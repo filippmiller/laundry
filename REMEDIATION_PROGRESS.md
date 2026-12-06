@@ -1,21 +1,25 @@
-# Remediation progress — PR #3 audit & remediation (2026-11-19)
+# Remediation progress — audit & remediation log (updated 2026-12-06)
 
-**AS-OF 2026-11-19, commit `b6ae600` on branch `docs/pr2-independent-audit-autonomous-wave`.**  
-Canonical task tracker: Beads (`bd list --status=open`, `bd show <id>`).  
-Independent dual audit record: [`docs/reports/PR3_INDEPENDENT_REVIEW.md`](docs/reports/PR3_INDEPENDENT_REVIEW.md).  
-Scenario status register: [`docs/coverage/PR3_SCENARIO_STATUS.json`](docs/coverage/PR3_SCENARIO_STATUS.json) and [`docs/coverage/PR3_SCENARIO_EXECUTION.csv`](docs/coverage/PR3_SCENARIO_EXECUTION.csv).
+**AS-OF 2026-12-06, post-`2d362ff` (Wave 11 remediation on `main` following audit `LND-FULL-2026-12-06`).**
+
+- Canonical task tracker: Beads (`bd list --status=open`, `bd show <id>`).
+- Current full-repo audit record: [`docs/audits/full-audit-2026-12-06/09_final-report.md`](docs/audits/full-audit-2026-12-06/09_final-report.md).
+- Historical PR #3 dual audit record: [`docs/reports/PR3_INDEPENDENT_REVIEW.md`](docs/reports/PR3_INDEPENDENT_REVIEW.md).
+- Historical PR #3 scenario register (not current `main` coverage): [`docs/coverage/PR3_SCENARIO_STATUS.json`](docs/coverage/PR3_SCENARIO_STATUS.json) and [`docs/coverage/PR3_SCENARIO_EXECUTION.csv`](docs/coverage/PR3_SCENARIO_EXECUTION.csv).
 
 ## Current verified baseline
 
 | Dimension | Verified State | Evidence |
 | --- | --- | --- |
-| Schema & migrations | **83 tables**, **25 migrations (`0000`–`0024`)**, **zero schema drift** | `drizzle/meta/0024_snapshot.json`, `drizzle/0024_backfill_legal_holds_and_paid_invoices.sql` |
-| Remediation Beads | **25 / 25 code-closable Beads closed** (`88` closed total; `bd list --status=open` shows **3** owner-only decisions) | `.beads/issues.jsonl` (`lnd-9l7`, `lnd-5me`, `lnd-8ev` open) |
-| Dual independent red-team audit | **20 / 20 P0/P1 findings closed** (Cold Red-Team Reviewer `pro` + OpenAI Codex `gpt-6.2-sol` over `bd48e57..388ddee`, fixed in `b6ae600`) | [`docs/reports/PR3_INDEPENDENT_REVIEW.md`](docs/reports/PR3_INDEPENDENT_REVIEW.md), `test/wave4b-remediation.integration.test.ts` |
-| Cross-role flows (`F01..F36`) | **30 / 36 `CROSS_ROLE_PASS`** (`2 BLOCKED` external routing/DR, `4 SPEC`) | `test/scenarios/cross-role-flows.integration.test.ts`, `test/scenarios/adversarial-business-edge-cases.integration.test.ts` |
-| Catalog scenarios (217 total) | **137 / 217 verified** (`82 CROSS_ROLE_PASS`, `50 API_PASS`, `4 BROWSER_PASS`, `1 UNIT_PASS`); `10 BLOCKED` on external hardware/providers; `70 SPEC` | `docs/coverage/PR3_SCENARIO_STATUS.json` |
-| Web UI & accessibility | UI primitive system (`apps/web/src/components/ui/`), WCAG 2.2 AA, lazy workspace code-splitting (`index.js` **385 kB**) | `docs/UI_SYSTEM.md`, `apps/web/src/workspaces/registry.ts`, `dist/web/assets/` |
-| Browser & viewport gates | **25 / 25 mobile/tablet/print views** verified; **11 / 11 browser smoke checks (`SMOKE_OK`)** | `scripts/verify-mobile-ui.mjs`, `scripts/smoke-e2e.mjs` |
+| Schema & migrations | **86 tables** across **15 schema files**, **32 SQL migrations (`0000`–`0031`)** | `src/db/schema/01-identity.ts`–`15-escalations.ts`, `drizzle/0000`–`0031` |
+| HTTP API surface | **140 mounted routes** under `/api/v1`, generated OpenAPI 3.1 | `src/api/server.ts`, `GET /api/v1/openapi.json` |
+| Test suite & CI | **92+ test files** (`test/`), `.github/workflows/ci.yml` (`quality` + `smoke` on PostgreSQL 16) | `test/**`, `.github/workflows/ci.yml` |
+| Remediation Beads | Canonical status via `bd list --status=open` (owner-only gates `lnd-9l7`, `lnd-5me`, `lnd-8ev` remain open) | `.beads/issues.jsonl` |
+| Web UI & accessibility | `apps/web` React 19 SPA, UI primitive system (`apps/web/src/components/ui/`), WCAG 2.2 AA, lazy workspace code-splitting | `docs/UI_SYSTEM.md`, `apps/web/src/workspaces/registry.ts` |
+| Browser & viewport gates | Playwright E2E smoke (`scripts/smoke-e2e.mjs`), mobile/tablet/print layout check (`scripts/verify-mobile-ui.mjs`), Wave 7/8/9 verification | `.github/workflows/ci.yml` |
+
+> [!NOTE]
+> The Wave 1–4B entries below document the historical 2026-11-19 PR #3 baseline (`83 tables / 25 migrations 0000–0024`); Waves 5–11 expanded the repository to **86 tables across 15 schema files**, **32 migrations (`0000`–`0031`)**, **140 mounted routes**, and **92+ test files**.
 
 ## Remediation waves completed
 
@@ -26,6 +30,7 @@ Scenario status register: [`docs/coverage/PR3_SCENARIO_STATUS.json`](docs/covera
 5. **Group C — Reliability & Infra (`8ceb503`):** Legal hold release trigger repair (`0023`), evidence upload/tombstone/retention pipeline, per-event transactional payment inbox, outbox backoff/DLQ, `SIMULATION_ONLY` routing gate, PG16 restore drill in CI (`lnd-ek8`, `lnd-ikt`, `lnd-pfj`, `lnd-0g5`, `lnd-wzt`, `lnd-23v`).
 6. **Scenario Execution Wave (`388ddee`):** Executed 30/36 cross-role journeys + adversarial business edge cases + API/OpenAPI contract sync, updating `PR3_SCENARIO_STATUS.json` (`lnd-2c0`).
 7. **Wave 4B Dual Red-Team Remediation (`b6ae600`):** Closed all 20 P0/P1 findings from independent `pro` + OpenAI Codex `gpt-6.2-sol` review (concurrency locks, partial delivery recovery, pickup stop completion on handoff, evidence ownership/order-scope/tombstones, backfill `0024`, inbox/outbox stale-processing lease reclaim, `GET /orders` ordering, `Router` `demo === null`, supplemental invoice payment, `smoke-e2e.mjs` toast selectors).
+8. **Waves 5–11 (`2d362ff` + Wave 11):** Added `courier_devices`, `order_escalations`, `support_message_drafts`, legal-hold tombstone guards, outbox activity indexing, `RequestGeneration` stale-response guards across workspaces, preview-grant signed cookie & `If-Match`/`expectedVersion` enforcement, actor-scoped offline evidence queue isolation, and documentation truth alignment (**86 tables across 15 schema files**, **32 migrations `0000`–`0031`**, **140 routes**, **92+ test files**).
 
 ## Remaining open gates (external / owner-only)
 

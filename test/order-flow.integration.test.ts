@@ -86,7 +86,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Slice B: quote to scheduled ord
     })).rejects.toThrow("QUOTE_HASH_MISMATCH");
     await expect(createOrder(db, f.principal, {
       quoteId: quote.id, acceptedQuoteHash: quote.quoteHash, termsVersion: f.catalog.termsVersion,
-      key: "order-stale", now: new Date("2026-12-31T00:00:00Z"),
+      key: "order-stale", now: new Date(new Date(quote.expiresAt).getTime() + 60_000),
     })).rejects.toThrow("QUOTE_EXPIRED");
   });
 

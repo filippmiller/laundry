@@ -8,6 +8,34 @@ import { runMigrations } from "../src/db/migrate.js";
 const url = process.env.TEST_DATABASE_URL ?? "postgres://postgres:postgres_test_only@127.0.0.1:55433/laundry_test";
 let server: EmbeddedPostgres | undefined;
 
+const SAFE_TEST_DATABASE_NAME_RE = /^(?:test|audit|spec)$|[_-](?:test|audit|spec)$/i;
+
+export function assertSafeTestDatabaseName(dbName: string, allowOverride = false): void {
+  if (allowOverride) return;
+  if (!SAFE_TEST_DATABASE_NAME_RE.test(dbName)) {
+    throw new Error(
+      `Refusing destructive test setup/reset against database "${dbName}": `
+      + `database name must match ${SAFE_TEST_DATABASE_NAME_RE} (or set ALLOW_DESTRUCTIVE_TEST_RESET=true to override).`,
+    );
+  }
+}
+
+async function queryAndAssertSafeDatabase(client: Client): Promise<void> {
+  const { rows } = await client.query<{ db: string }>("SELECT current_database() AS db");
+  const dbName = rows[0]?.db ?? "";
+  assertSafeTestDatabaseName(dbName, process.env.ALLOW_DESTRUCTIVE_TEST_RESET === "true");
+}
+
+async function assertSafeTargetDatabase(connectionString: string): Promise<void> {
+  const client = new Client({ connectionString });
+  try {
+    await client.connect();
+    await queryAndAssertSafeDatabase(client);
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
 async function reachable() {
   const client = new Client({ connectionString: url, connectionTimeoutMillis: 1_500 });
   try {
@@ -163,11 +191,16 @@ async function boot(dataDir: string, reset: boolean) {
  * tested nothing. This guard turns that silent exit into a failure no matter where the hang is.
  */
 let setupFinished = false;
-process.once("exit", (code) => {
-  if (!setupFinished && code === 0) process.exitCode = 1;
-});
+let exitGuardInstalled = false;
 
 export async function setup() {
+  setupFinished = false;
+  if (!exitGuardInstalled) {
+    exitGuardInstalled = true;
+    process.once("exit", (code) => {
+      if (!setupFinished && code === 0) process.exitCode = 1;
+    });
+  }
   if (!(await reachable())) {
     const dataDir = ".pgdata-test";
     try {
@@ -184,6 +217,7 @@ export async function setup() {
       }
     }
   }
+  await assertSafeTargetDatabase(url);
   await runMigrations(url, "./drizzle");
   await resetTestData(url);
   setupFinished = true;
@@ -204,6 +238,7 @@ async function resetTestData(connectionString: string) {
   const client = new Client({ connectionString });
   try {
     await client.connect();
+    await queryAndAssertSafeDatabase(client);
     await client.query(`
       DO $reset$
       DECLARE

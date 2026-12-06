@@ -278,8 +278,14 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 3B admin, evidence, compen
       key: `thr-${rid()}`,
     });
 
+    const [firstMsg] = await db.select({ createdAt: supportMessages.createdAt })
+      .from(supportMessages)
+      .where(eq(supportMessages.threadId, thread.threadId))
+      .limit(1);
+    expect(firstMsg).toBeDefined();
+
     // Insert 504 more messages with monotonically increasing timestamps so total = 505 messages.
-    const baseTime = Date.now() + 1_000;
+    const baseTime = firstMsg.createdAt.getTime() + 1_000;
     const bulk = Array.from({ length: 504 }, (_, idx) => ({
       threadId: thread.threadId,
       authorId: idx % 2 === 0 ? support.userId : f.principal.userId,

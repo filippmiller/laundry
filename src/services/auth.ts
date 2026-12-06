@@ -1,4 +1,4 @@
-import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
+import { randomBytes, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import {
@@ -32,6 +32,47 @@ export function verifyPreviewKey(givenKey: string | undefined): boolean {
   if (!expected) return process.env.NODE_ENV !== "production";
   const actualBuf = Buffer.from(givenKey ?? "");
   const expectedBuf = Buffer.from(expected);
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
+export const PREVIEW_GRANT_COOKIE = "laundry_preview_grant";
+
+/**
+ * Signs a short-lived preview access grant token (`${expiresAtEpochSec}.${hmacHex}`)
+ * using `PREVIEW_ACCESS_KEY` so a browser reload preserves preview unlock without
+ * re-sending the raw access key on every request.
+ */
+export function signPreviewGrant(ttlSeconds = 8 * 3600): string {
+  const secret = process.env.PREVIEW_ACCESS_KEY;
+  if (!secret) {
+    throw new Error("PREVIEW_ACCESS_KEY is required to sign preview grant");
+  }
+  const expiresAtEpochSec = Math.floor(Date.now() / 1000) + Math.floor(ttlSeconds);
+  const payload = String(expiresAtEpochSec);
+  const hmacHex = createHmac("sha256", secret).update(payload).digest("hex");
+  return `${payload}.${hmacHex}`;
+}
+
+/**
+ * Verifies a signed preview grant cookie token against `PREVIEW_ACCESS_KEY` in constant time.
+ * Returns `false` whenever `PREVIEW_ACCESS_KEY` is unset, the signature mismatches, or expired.
+ */
+export function verifyPreviewGrant(token: string | undefined): boolean {
+  const secret = process.env.PREVIEW_ACCESS_KEY;
+  if (!secret || !token) return false;
+  const dotIdx = token.indexOf(".");
+  if (dotIdx <= 0 || dotIdx === token.length - 1) return false;
+  const expiresRaw = token.slice(0, dotIdx);
+  const givenHex = token.slice(dotIdx + 1);
+  if (!/^\d+$/.test(expiresRaw) || !/^[0-9a-f]{64}$/.test(givenHex)) return false;
+  const expiresAtEpochSec = Number(expiresRaw);
+  if (!Number.isSafeInteger(expiresAtEpochSec) || expiresAtEpochSec <= Math.floor(Date.now() / 1000)) {
+    return false;
+  }
+  const expectedHex = createHmac("sha256", secret).update(expiresRaw).digest("hex");
+  const actualBuf = Buffer.from(givenHex, "utf8");
+  const expectedBuf = Buffer.from(expectedHex, "utf8");
   if (actualBuf.length !== expectedBuf.length) return false;
   return timingSafeEqual(actualBuf, expectedBuf);
 }
@@ -71,12 +112,27 @@ export async function ensureSystemPrincipal(db: Db, organizationId: string): Pro
 
 export async function demoLogin(
   db: Db,
-  input: { organizationId: string; phone: string; displayName?: string; roles: Role[]; partnerId?: string | null; ttlMinutes?: number },
+  input: {
+    organizationId: string;
+    phone: string;
+    displayName?: string;
+    roles: Role[];
+    partnerId?: string | null;
+    ttlMinutes?: number;
+    previewKey?: string;
+    previewGrantCookie?: string;
+  },
   options?: { previewAuthorized?: boolean },
 ) {
   const previewAuthorized = process.env.PREVIEW_MODE === "enabled" && options?.previewAuthorized === true;
   if (process.env.NODE_ENV === "production" && !previewAuthorized) {
     throw new AppError("UNAUTHORIZED", "DEMO_AUTH_DISABLED");
+  }
+  if (previewKeyRequired()) {
+    const authorized = verifyPreviewKey(input.previewKey) || verifyPreviewGrant(input.previewGrantCookie);
+    if (!authorized) {
+      throw new AppError("FORBIDDEN", "PREVIEW_KEY_REQUIRED");
+    }
   }
   if (!input.roles.length) throw new AppError("VALIDATION_ERROR", "ROLE_REQUIRED");
   await ensureOrganization(db, input.organizationId);
@@ -119,9 +175,21 @@ export async function demoLogin(
  */
 export async function previewDemoLogin(
   db: Db,
-  input: { organizationId: string; phone: string; roles: Role[] },
+  input: {
+    organizationId: string;
+    phone: string;
+    roles: Role[];
+    previewKey?: string;
+    previewGrantCookie?: string;
+  },
 ) {
   if (!isPreviewProfileEnabled()) throw new AppError("NOT_FOUND");
+  if (previewKeyRequired()) {
+    const authorized = verifyPreviewKey(input.previewKey) || verifyPreviewGrant(input.previewGrantCookie);
+    if (!authorized) {
+      throw new AppError("FORBIDDEN", "PREVIEW_KEY_REQUIRED");
+    }
+  }
 
   const [tenant] = await db.select().from(organizations)
     .where(eq(organizations.name, PREVIEW_TENANT_NAME)).limit(1);

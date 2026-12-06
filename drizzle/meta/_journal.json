@@ -218,6 +218,13 @@
       "when": 1796217796132,
       "tag": "0030_outbox_order_activity_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1796217796200,
+      "tag": "0031_ledger_balance_trigger_scoped",
+      "breakpoints": true
     }
   ]
 }

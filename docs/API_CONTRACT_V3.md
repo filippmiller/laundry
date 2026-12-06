@@ -1,6 +1,10 @@
-# Laundry — proposed API contract v3
+# Laundry — proposed API contract v3 (historical design draft)
 
-Status: design only, not deployed. Base /api/v1; JSON; RUB amounts integer kopeks; UTC ISO timestamps. OpenAPI 3.1 and Zod validation should be generated after schema signoff.
+> [!WARNING]
+> **Historical design contract — not the live API reference.**
+> The implemented Fastify API in [`src/api/server.ts`](../src/api/server.ts) mounts **140 routes** under `/api/v1` and generates the authoritative machine-readable contract at `GET /api/v1/openapi.json` (plus error codes in [`src/core/errors.ts`](../src/core/errors.ts)). Several early design paths below (e.g. `/orders/:id/slot-change-quotes`, `/orders/:id/slot-changes`, `/courier/handoffs`, `/dispatch/routes/:id/reassign`) were superseded or renamed during implementation (for example `/orders/:id/reschedule`, `/partner/receipts`, `/dispatch/pickups/assign`, `/dispatch/deliveries/assign`). Do not treat this draft as exhaustive or normative for current endpoints.
+
+Status: historical pre-implementation design draft. Base `/api/v1`; JSON; RUB amounts integer kopeks; UTC ISO timestamps. Live OpenAPI 3.1 and Zod schemas are served directly from `src/api/server.ts`.
 
 ## Shared contract
 Idempotency-Key required on bookings, custody, payments, claims decisions and refunds. If-Match or expected_version for mutations. X-Request-ID for tracing. Error shape: {error:{code,message,request_id,details}}. Errors: VALIDATION_ERROR, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, CONFLICT_VERSION, INVALID_TRANSITION, CAPACITY_UNAVAILABLE, QUOTE_EXPIRED, APPROVAL_REQUIRED, PAYMENT_PENDING, DEPENDENCY_UNAVAILABLE. Never expose another tenant's resource existence.

@@ -12,12 +12,16 @@ export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type DbLike = Db | Tx;
 
 export function createPool(connectionString: string, options: { max?: number } = {}) {
-  return new Pool({
+  const pool = new Pool({
     connectionString,
     max: options.max ?? 10,
     application_name: "laundry",
     connectionTimeoutMillis: 10_000,
   });
+  pool.on("error", (err) => {
+    console.error("[db-pool] unexpected idle client error", err);
+  });
+  return pool;
 }
 
 export function createDb(connectionString: string, options: { max?: number } = {}) {

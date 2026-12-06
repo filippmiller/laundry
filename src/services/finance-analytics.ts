@@ -252,10 +252,17 @@ export async function financeAnalytics(db: Db, principal: Principal): Promise<Fi
         GROUP BY state
       `),
       db.execute(sql`
-        SELECT COALESCE(SUM(amount_kopeks), 0) AS total_kopeks
-        FROM payment_intents
-        WHERE organization_id = ${organizationId}
-          AND state IN ('disputed', 'chargeback_lost')
+        SELECT COALESCE(SUM(GREATEST(0, pi.amount_kopeks - COALESCE(rf.completed_refunds, 0))), 0) AS total_kopeks
+        FROM payment_intents pi
+        LEFT JOIN LATERAL (
+          SELECT SUM(r.amount_kopeks) AS completed_refunds
+          FROM refunds r
+          WHERE r.payment_intent_id = pi.id
+            AND r.organization_id = pi.organization_id
+            AND r.state = 'completed'
+        ) rf ON TRUE
+        WHERE pi.organization_id = ${organizationId}
+          AND pi.state IN ('disputed', 'chargeback_lost')
       `),
       db.execute(sql`
         SELECT
