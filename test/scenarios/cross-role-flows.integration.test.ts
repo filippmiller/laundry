@@ -1515,14 +1515,15 @@ describe("Cross-role end-to-end flows (F01..F36)", () => {
     })).statusCode).toBe(200);
 
     // Finance creates partner invoice
+    const invoiceNowMs = Date.now();
     const pInvRes = await app.inject({
       method: "POST",
       url: "/api/v1/finance/partner-invoices",
       headers: cookieHeader(finance.cookie, { "idempotency-key": `pinv-${randomUUID()}` }),
       payload: {
         partnerId,
-        periodStart: "2026-01-01T00:00:00.000Z",
-        periodEnd: "2027-01-01T00:00:00.000Z",
+        periodStart: new Date(invoiceNowMs - 86_400_000).toISOString(),
+        periodEnd: new Date(invoiceNowMs + 86_400_000).toISOString(),
       },
     });
     expect(pInvRes.statusCode, pInvRes.body).toBe(200);

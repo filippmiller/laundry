@@ -36,23 +36,51 @@ type WholesaleTerms = {
   wholesalePerPieceKopeks?: number;
 };
 
+function parseVersionTuple(version: string): number[] {
+  return (version.match(/\d+/g) ?? []).map(part => Number(part));
+}
+
+function compareVersionDesc(a: string, b: string): number {
+  const ta = parseVersionTuple(a);
+  const tb = parseVersionTuple(b);
+  const len = Math.max(ta.length, tb.length);
+  for (let i = 0; i < len; i++) {
+    const va = ta[i] ?? 0;
+    const vb = tb[i] ?? 0;
+    if (vb !== va) return vb - va;
+  }
+  return b.localeCompare(a);
+}
+
+function compareEffectiveVersionDesc<T extends { effectiveFrom: Date; version: string; id: string }>(a: T, b: T): number {
+  const timeDiff = b.effectiveFrom.getTime() - a.effectiveFrom.getTime();
+  if (timeDiff !== 0) return timeDiff;
+  const versionDiff = compareVersionDesc(a.version, b.version);
+  if (versionDiff !== 0) return versionDiff;
+  return b.id.localeCompare(a.id);
+}
+
 /**
  * Selects the latest active, signed wholesale contract for a partner and its active
  * `partner_price_versions` row (if any). Unsigned, future, and expired contracts are excluded.
  */
 async function resolveActivePartnerContract(tx: Tx, partnerId: string, now = new Date()) {
-  const [contract] = await tx.select().from(partnerContracts).where(and(
+  const activeContracts = await tx.select().from(partnerContracts).where(and(
     eq(partnerContracts.partnerId, partnerId),
     eq(partnerContracts.signed, true),
     lte(partnerContracts.effectiveFrom, now),
     or(isNull(partnerContracts.effectiveTo), gte(partnerContracts.effectiveTo, now)),
-  )).orderBy(desc(partnerContracts.version), desc(partnerContracts.effectiveFrom)).limit(1);
+  ));
+  activeContracts.sort(compareEffectiveVersionDesc);
+  const contract = activeContracts[0];
   if (!contract) return null;
 
-  const [priceVersion] = await tx.select().from(partnerPriceVersions).where(and(
+  const activePriceVersions = await tx.select().from(partnerPriceVersions).where(and(
     eq(partnerPriceVersions.contractId, contract.id),
     lte(partnerPriceVersions.effectiveFrom, now),
-  )).orderBy(desc(partnerPriceVersions.effectiveFrom), desc(partnerPriceVersions.version)).limit(1);
+  ));
+  activePriceVersions.sort(compareEffectiveVersionDesc);
+  const priceVersion = activePriceVersions[0];
 
   const priceTerms = (priceVersion?.pricesJson ?? {}) as WholesaleTerms;
   const contractTerms = (contract.termsJson ?? {}) as WholesaleTerms;
@@ -364,10 +392,19 @@ function assertAssignedPartner(order: { assignedPartnerId: string | null }, prin
   }
 }
 
+const ASSIGNABLE_PARTNER_ORDER_STATES: readonly OrderState[] = [
+  "draft",
+  "confirmed",
+  "scheduled",
+  "pickup_assigned",
+  "picked_up",
+  "at_hub",
+];
+
 export async function assignOrderToPartner(
   db: Db,
   principal: Principal,
-  input: { orderId: string; partnerId: string; key: string },
+  input: { orderId: string; partnerId: string; key: string; expectedVersion?: number },
 ) {
   assertRole(principal, ...ROLE_GROUPS.dispatcher);
   return withIdempotencyFlat(db, {
@@ -376,8 +413,11 @@ export async function assignOrderToPartner(
   }, async tx => {
     const [order] = await tx.select().from(orders).where(and(
       eq(orders.id, input.orderId), eq(orders.organizationId, principal.organizationId),
-    )).limit(1);
+    )).for("update").limit(1);
     if (!order) throw errors.notFound("order");
+    if (input.expectedVersion !== undefined && order.version !== input.expectedVersion) {
+      throw errors.version(order.version);
+    }
     const [partner] = await tx.select({ id: partners.id }).from(partners).where(and(
       eq(partners.id, input.partnerId), eq(partners.organizationId, principal.organizationId),
     )).limit(1);
@@ -385,11 +425,16 @@ export async function assignOrderToPartner(
     if (order.assignedPartnerId && order.assignedPartnerId !== partner.id) {
       throw new AppError("CUSTODY_CONFLICT", "ORDER_ALREADY_ASSIGNED", { partnerId: order.assignedPartnerId });
     }
-    if (["partner_received", "inspection", "processing", "quality_check", "ready"].includes(order.lifecycleState)) {
-      throw errors.transition(order.lifecycleState, "assign_partner");
+    if (!ASSIGNABLE_PARTNER_ORDER_STATES.includes(order.lifecycleState as OrderState)) {
+      throw new AppError("INVALID_TRANSITION", "ORDER_NOT_ASSIGNABLE_TO_PARTNER", { state: order.lifecycleState });
     }
-    await tx.update(orders).set({ assignedPartnerId: partner.id, version: order.version + 1 })
-      .where(and(eq(orders.id, order.id), eq(orders.version, order.version)));
+    if (order.assignedPartnerId === partner.id) {
+      return { orderId: order.id, partnerId: partner.id };
+    }
+    const [updated] = await tx.update(orders).set({ assignedPartnerId: partner.id, version: order.version + 1 })
+      .where(and(eq(orders.id, order.id), eq(orders.version, order.version)))
+      .returning({ id: orders.id });
+    if (!updated) throw errors.version(order.version);
     await appendEvent(tx, {
       principal, aggregateType: "order", aggregateId: order.id,
       eventType: "order.partner_assigned", payload: { partnerId: partner.id },
@@ -1470,12 +1515,23 @@ export async function recordQualityCheck(
     }
     const to = nextState("processing", "qc_start", principal);
     let finalState: OrderState = to;
-    await tx.update(orders).set({ lifecycleState: to, version: order.version + 1 })
-      .where(and(eq(orders.id, order.id), eq(orders.version, order.version)));
+    const [qcStarted] = await tx.update(orders).set({ lifecycleState: to, version: order.version + 1 })
+      .where(and(eq(orders.id, order.id), eq(orders.version, order.version)))
+      .returning({ id: orders.id });
+    if (!qcStarted) throw errors.version(order.version);
+    await appendEvent(tx, {
+      principal,
+      aggregateType: "order",
+      aggregateId: order.id,
+      eventType: "order.qc_started",
+      payload: { state: to, version: order.version + 1 },
+    });
     if (allPassed) {
       finalState = nextState("quality_check", "pack", principal);
-      await tx.update(orders).set({ lifecycleState: finalState, version: order.version + 2 })
-        .where(and(eq(orders.id, order.id), eq(orders.version, order.version + 1)));
+      const [qcReady] = await tx.update(orders).set({ lifecycleState: finalState, version: order.version + 2 })
+        .where(and(eq(orders.id, order.id), eq(orders.version, order.version + 1)))
+        .returning({ id: orders.id });
+      if (!qcReady) throw errors.version(order.version + 1);
       if (outboundContainerCode && outboundSealCode) {
         const [outboundSeal] = await tx.select().from(seals).where(and(
           eq(seals.organizationId, principal.organizationId),
@@ -1484,7 +1540,8 @@ export async function recordQualityCheck(
         if (!outboundSeal || outboundSeal.state !== "available") {
           throw new AppError("CUSTODY_CONFLICT", "SEAL_NOT_AVAILABLE", { serial: outboundSealCode });
         }
-        await tx.update(containerAssignments).set({ unassignedAt: new Date() }).where(and(
+        const repackedAt = new Date();
+        await tx.update(containerAssignments).set({ unassignedAt: repackedAt }).where(and(
           eq(containerAssignments.organizationId, principal.organizationId),
           eq(containerAssignments.orderId, order.id),
           isNull(containerAssignments.unassignedAt),
@@ -1520,6 +1577,7 @@ export async function recordQualityCheck(
           containerId: outboundContainer.id,
           orderId: order.id,
           sealId: outboundSeal.id,
+          assignedAt: repackedAt,
         });
       }
     } else {
@@ -1529,8 +1587,10 @@ export async function recordQualityCheck(
         systemActor: "recordQualityCheck",
         reason: "automatic rewash after quality check failure",
       });
-      await tx.update(orders).set({ lifecycleState: finalState, version: order.version + 2 })
-        .where(and(eq(orders.id, order.id), eq(orders.version, order.version + 1)));
+      const [qcRewash] = await tx.update(orders).set({ lifecycleState: finalState, version: order.version + 2 })
+        .where(and(eq(orders.id, order.id), eq(orders.version, order.version + 1)))
+        .returning({ id: orders.id });
+      if (!qcRewash) throw errors.version(order.version + 1);
     }
     if (allPassed) {
       await tx.update(batches).set({ state: "packed" }).where(and(
@@ -1571,6 +1631,7 @@ export async function recordQualityCheck(
       payload: {
         results: input.results,
         state: finalState,
+        version: order.version + 2,
         ...(allPassed && outboundContainerCode && outboundSealCode
           ? { outboundContainerCode, outboundSealCode }
           : {}),

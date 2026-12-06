@@ -28,8 +28,10 @@ export async function appendEvent(
     eventType: string;
     payload?: Record<string, unknown>;
     reason?: string;
+    availableAt?: Date;
   },
 ) {
+  const now = new Date();
   // The id of the outbox row is the id of the event: a caller that has to name the event in a
   // dedupe key (so that a replay collapses into the first delivery) needs it back.
   const [event] = await tx.insert(outboxEvents).values({
@@ -37,11 +39,12 @@ export async function appendEvent(
     aggregateType: input.aggregateType,
     aggregateId: input.aggregateId,
     eventType: input.eventType,
+    availableAt: input.availableAt ?? now,
     payloadJson: {
       ...input.payload,
       actorId: input.principal.userId,
       requestId: input.principal.requestId,
-      occurredAt: new Date().toISOString(),
+      occurredAt: now.toISOString(),
     },
   }).returning({ id: outboxEvents.id });
   await tx.insert(auditEvents).values({

@@ -1,11 +1,11 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, sum } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.js";
-import { paymentEvents, paymentIntents, refunds } from "../db/schema.js";
+import { orders, paymentEvents, paymentIntents, refunds } from "../db/schema.js";
 import { assertRole, type Principal } from "../core/context.js";
 import { AppError } from "../core/errors.js";
 import { appendEvent } from "../core/events.js";
 import { hashRequest, withIdempotencyFlat } from "../core/idempotency.js";
-import { postCaptureJournalTx, postRefundJournalTx } from "./finance.js";
+import { postCaptureJournalTx, postChargebackJournalTx, postRefundJournalTx, postRevenueRecognitionJournalTx } from "./finance.js";
 
 const MAX_ATTEMPTS = 5;
 export const PAYMENT_INBOX_LEASE_MS = 5 * 60 * 1000;
@@ -127,6 +127,19 @@ async function applyEvent(tx: Tx, eventType: string, intent: Intent) {
           amountKopeks: intent.amountKopeks,
           description: "Оплата (вебхук провайдера)",
         });
+        const [order] = await tx.select({ id: orders.id, lifecycleState: orders.lifecycleState })
+          .from(orders)
+          .where(and(eq(orders.id, intent.orderId), eq(orders.organizationId, intent.organizationId)))
+          .limit(1);
+        if (order?.lifecycleState === "closed") {
+          await postRevenueRecognitionJournalTx(tx, {
+            organizationId: intent.organizationId,
+            orderId: order.id,
+            amountKopeks: intent.amountKopeks,
+            sourceId: `${order.id}:${intent.id}`,
+            description: `Признание выручки по заказу ${order.id} (поздний вебхук)`,
+          });
+        }
       }
       return;
     }
@@ -155,9 +168,32 @@ async function applyEvent(tx: Tx, eventType: string, intent: Intent) {
     }
     case "chargeback":
     case "dispute": {
-      if (intent.state !== "chargeback_lost") {
-        await tx.update(paymentIntents).set({ state: "disputed" }).where(eq(paymentIntents.id, intent.id));
+      const [settledRow] = await tx.select({ total: sum(refunds.amountKopeks) }).from(refunds).where(and(
+        eq(refunds.organizationId, intent.organizationId),
+        eq(refunds.paymentIntentId, intent.id),
+        eq(refunds.state, "completed"),
+      ));
+      const settledRefunds = Number(settledRow?.total ?? 0);
+      const disputedKopeks = Math.max(0, intent.amountKopeks - settledRefunds);
+      if (intent.state === "disputed" || intent.state === "chargeback_lost") {
+        await postChargebackJournalTx(tx, {
+          organizationId: intent.organizationId,
+          orderId: intent.orderId,
+          paymentIntentId: intent.id,
+          amountKopeks: disputedKopeks,
+        });
+        return;
       }
+      if (!["captured", "partially_refunded"].includes(intent.state)) {
+        throw new Error("INVALID_CHARGEBACK_STATE");
+      }
+      await tx.update(paymentIntents).set({ state: "disputed" }).where(eq(paymentIntents.id, intent.id));
+      await postChargebackJournalTx(tx, {
+        organizationId: intent.organizationId,
+        orderId: intent.orderId,
+        paymentIntentId: intent.id,
+        amountKopeks: disputedKopeks,
+      });
       return;
     }
     default:
@@ -231,14 +267,40 @@ export async function markChargeback(
     if (!(locked.rows as unknown[]).length) throw new AppError("NOT_FOUND", "NOT_FOUND", { resource: "payment intent" });
     const [intent] = await tx.select().from(paymentIntents).where(eq(paymentIntents.id, input.paymentIntentId)).limit(1);
     if (!intent) throw new AppError("NOT_FOUND", "NOT_FOUND", { resource: "payment intent" });
-    if (!["captured", "partially_refunded", "refunded"].includes(intent.state)) {
+    const [settledRow] = await tx.select({ total: sum(refunds.amountKopeks) }).from(refunds).where(and(
+      eq(refunds.organizationId, intent.organizationId),
+      eq(refunds.paymentIntentId, intent.id),
+      eq(refunds.state, "completed"),
+    ));
+    const settledRefunds = Number(settledRow?.total ?? 0);
+    const disputedKopeks = Math.max(0, intent.amountKopeks - settledRefunds);
+    if (intent.state === "disputed" || intent.state === "chargeback_lost") {
+      await postChargebackJournalTx(tx, {
+        organizationId: intent.organizationId,
+        orderId: intent.orderId,
+        paymentIntentId: intent.id,
+        amountKopeks: disputedKopeks,
+      });
+      return { paymentIntentId: intent.id, state: intent.state };
+    }
+    if (intent.state === "refunded") {
+      throw new AppError("INVALID_TRANSITION", "PAYMENT_ALREADY_REFUNDED", { state: intent.state });
+    }
+    if (!["captured", "partially_refunded"].includes(intent.state)) {
       throw new AppError("FINANCIAL_HOLD", "PAYMENT_NOT_DISPUTABLE", { state: intent.state });
     }
     await tx.update(paymentIntents).set({ state: "disputed" }).where(eq(paymentIntents.id, intent.id));
+    await postChargebackJournalTx(tx, {
+      organizationId: intent.organizationId,
+      orderId: intent.orderId,
+      paymentIntentId: intent.id,
+      amountKopeks: disputedKopeks,
+      description: `Чарджбэк по платежу ${intent.id}: ${input.reason}`,
+    });
     await appendEvent(tx, {
       principal, aggregateType: "payment", aggregateId: intent.id,
       eventType: "payment.chargeback", reason: input.reason,
-      payload: { amountKopeks: intent.amountKopeks },
+      payload: { amountKopeks: disputedKopeks, settledRefundKopeks: settledRefunds },
     });
     return { paymentIntentId: intent.id, state: "disputed" as const };
   });

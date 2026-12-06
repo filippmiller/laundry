@@ -11,7 +11,16 @@ import type { Db } from "../db/client.js";
 import { assertRole, hasRole, type Principal, type Role, ROLE_GROUPS } from "../core/context.js";
 import { AppError } from "../core/errors.js";
 import { hashRequest, isUniqueViolation } from "../core/idempotency.js";
-import { demoLogin, logout, previewDemoLogin, principalFromToken, previewKeyRequired } from "../services/auth.js";
+import {
+  PREVIEW_GRANT_COOKIE,
+  demoLogin,
+  logout,
+  previewDemoLogin,
+  principalFromToken,
+  previewKeyRequired,
+  signPreviewGrant,
+  verifyPreviewGrant,
+} from "../services/auth.js";
 import { isPreviewProfileEnabled } from "../core/preview.js";
 import { listServices, listWindows, resolveAddress } from "../services/catalog.js";
 import { createQuote, getQuote } from "../services/quotes.js";
@@ -118,6 +127,48 @@ function idempotencyKey(ctx: Ctx) {
   const key = (typeof header === "string" ? header : undefined) ?? ctx.body?.key;
   if (!key || typeof key !== "string") throw new AppError("VALIDATION_ERROR", "IDEMPOTENCY_KEY_REQUIRED");
   return key;
+}
+
+/**
+ * Parses optimistic-concurrency version expectations from either the HTTP `If-Match` header
+ * (accepts `"3"`, `W/"3"`, or `3`) or the JSON body (`expectedVersion` / `expected_version`).
+ * Rejects malformed headers and disagreements between header and body.
+ */
+function parseExpectedVersion(
+  req: FastifyRequest,
+  body?: { expectedVersion?: number; expected_version?: number },
+): number | undefined {
+  let headerVersion: number | undefined;
+  const rawIfMatch = req.headers["if-match"];
+  if (rawIfMatch !== undefined) {
+    if (typeof rawIfMatch !== "string") {
+      throw new AppError("VALIDATION_ERROR", "INVALID_IF_MATCH");
+    }
+    const trimmed = rawIfMatch.trim();
+    const match = /^(?:W\/"([1-9]\d*)"|"([1-9]\d*)"|([1-9]\d*))$/.exec(trimmed);
+    if (!match) {
+      throw new AppError("VALIDATION_ERROR", "INVALID_IF_MATCH");
+    }
+    const parsed = Number(match[1] ?? match[2] ?? match[3]);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new AppError("VALIDATION_ERROR", "INVALID_IF_MATCH");
+    }
+    headerVersion = parsed;
+  }
+
+  if (
+    body?.expectedVersion !== undefined
+    && body?.expected_version !== undefined
+    && body.expectedVersion !== body.expected_version
+  ) {
+    throw new AppError("VALIDATION_ERROR", "CONFLICTING_EXPECTED_VERSION");
+  }
+  const bodyVersion = body?.expectedVersion ?? body?.expected_version;
+
+  if (headerVersion !== undefined && bodyVersion !== undefined && headerVersion !== bodyVersion) {
+    throw new AppError("VALIDATION_ERROR", "CONFLICTING_EXPECTED_VERSION");
+  }
+  return headerVersion ?? bodyVersion;
 }
 
 export function buildApp(db: Db) {
@@ -345,10 +396,14 @@ export function buildApp(db: Db) {
     // presence of demo data, so the key field never appeared and the backend accepted any key.
     // The server states the truth instead: the field shows up exactly when a key is enforced.
     method: "GET", path: "/preview/config", summary: "Whether the isolated preview is enabled and whether it needs an access key", tags: ["System"], public: true,
-    handler: () => ({
-      previewEnabled: isPreviewProfileEnabled(),
-      requiresPreviewKey: previewKeyRequired(),
-    }),
+    handler: ctx => {
+      const cookies = ctx.request.cookies as Record<string, string | undefined> | undefined;
+      return {
+        previewEnabled: isPreviewProfileEnabled(),
+        requiresPreviewKey: previewKeyRequired(),
+        previewUnlocked: previewKeyRequired() ? verifyPreviewGrant(cookies?.[PREVIEW_GRANT_COOKIE]) : true,
+      };
+    },
   });
   add({
     method: "GET", path: "/health/ready", summary: "Readiness", tags: ["System"], public: true,
@@ -388,13 +443,28 @@ export function buildApp(db: Db) {
         "platform_finance", "platform_admin", "security_auditor", "system_worker",
       ])).min(1),
       partnerId: z.uuid().nullable().optional(),
+      previewKey: z.string().optional(),
     }),
     handler: async ctx => {
       // The isolated preview profile signs a visitor in as one of the seeded demo personas;
       // everywhere else the ordinary demo login applies and refuses to run in production.
+      const cookies = ctx.request.cookies as Record<string, string | undefined> | undefined;
+      const headerPreviewKey = typeof ctx.request.headers["x-preview-access-key"] === "string"
+        ? ctx.request.headers["x-preview-access-key"]
+        : undefined;
+      const previewKey = ctx.body.previewKey ?? headerPreviewKey;
+      const previewGrantCookie = cookies?.[PREVIEW_GRANT_COOKIE];
       const result = isPreviewProfileEnabled()
-        ? await previewDemoLogin(db, ctx.body)
-        : await demoLogin(db, ctx.body);
+        ? await previewDemoLogin(db, {
+          ...ctx.body,
+          previewKey,
+          previewGrantCookie,
+        })
+        : await demoLogin(db, {
+          ...ctx.body,
+          previewKey,
+          previewGrantCookie,
+        });
       ctx.reply.setCookie(SESSION_COOKIE, result.token, {
         httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/",
         maxAge: 12 * 60 * 60,
@@ -459,6 +529,16 @@ export function buildApp(db: Db) {
         ctx.reply.setCookie(SESSION_COOKIE, result.sessionToken, {
           httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/",
           maxAge: 12 * 60 * 60,
+        });
+      }
+      if (result.unlocked && previewKeyRequired()) {
+        const isHttps = process.env.NODE_ENV === "production" || ctx.request.protocol === "https";
+        ctx.reply.setCookie(PREVIEW_GRANT_COOKIE, signPreviewGrant(), {
+          httpOnly: true,
+          sameSite: "lax",
+          secure: isHttps,
+          path: "/",
+          maxAge: 8 * 3600,
         });
       }
       return {
@@ -681,26 +761,42 @@ export function buildApp(db: Db) {
       reason: z.string().min(3),
       retainedKopeks: z.number().int().nonnegative().optional(),
       deferRefundSettlement: z.boolean().optional(),
+      expectedVersion: z.number().int().positive().optional(),
+      expected_version: z.number().int().positive().optional(),
       key: z.string().optional(),
     }),
-    handler: ctx => cancelOrder(db, ctx.principal, {
-      orderId: ctx.params.id,
-      reason: ctx.body.reason,
-      retainedKopeks: ctx.body.retainedKopeks,
-      deferRefundSettlement: ctx.body.deferRefundSettlement,
-      key: idempotencyKey(ctx),
-    }),
+    handler: ctx => {
+      const expectedVersion = parseExpectedVersion(ctx.request, ctx.body);
+      return cancelOrder(db, ctx.principal, {
+        orderId: ctx.params.id,
+        reason: ctx.body.reason,
+        retainedKopeks: ctx.body.retainedKopeks,
+        deferRefundSettlement: ctx.body.deferRefundSettlement,
+        key: idempotencyKey(ctx),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      });
+    },
   });
   add({
     method: "POST", path: "/orders/:id/reschedule", summary: "Swap both capacity reservations atomically", tags: ["Customer"],
     params: idSchema,
     body: z.object({
-      pickupReservationId: z.uuid(), deliveryReservationId: z.uuid(), key: z.string().optional(),
+      pickupReservationId: z.uuid(),
+      deliveryReservationId: z.uuid(),
+      expectedVersion: z.number().int().positive().optional(),
+      expected_version: z.number().int().positive().optional(),
+      key: z.string().optional(),
     }),
-    handler: ctx => rescheduleOrder(db, ctx.principal, {
-      orderId: ctx.params.id, pickupReservationId: ctx.body.pickupReservationId,
-      deliveryReservationId: ctx.body.deliveryReservationId, key: idempotencyKey(ctx),
-    }),
+    handler: ctx => {
+      const expectedVersion = parseExpectedVersion(ctx.request, ctx.body);
+      return rescheduleOrder(db, ctx.principal, {
+        orderId: ctx.params.id,
+        pickupReservationId: ctx.body.pickupReservationId,
+        deliveryReservationId: ctx.body.deliveryReservationId,
+        key: idempotencyKey(ctx),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      });
+    },
   });
   add({
     method: "GET", path: "/orders/:id", summary: "Order detail (role-scoped projection)", tags: ["Customer"],
@@ -995,11 +1091,23 @@ export function buildApp(db: Db) {
     body: z.object({
       outcome: z.enum(["delivered", "partial", "recipient_unavailable", "wrong_recipient", "refused", "damaged"]),
       deliveredGarmentIds: z.array(z.uuid()).optional(), recipientProof: z.record(z.string(), z.unknown()).optional(),
-      reason: z.string().optional(), key: z.string().optional(),
+      reason: z.string().optional(),
+      expectedVersion: z.number().int().positive().optional(),
+      expected_version: z.number().int().positive().optional(),
+      key: z.string().optional(),
     }),
-    handler: ctx => recordDeliveryAttempt(db, ctx.principal, {
-      stopId: ctx.params.id, ...ctx.body, key: idempotencyKey(ctx),
-    }),
+    handler: ctx => {
+      const expectedVersion = parseExpectedVersion(ctx.request, ctx.body);
+      return recordDeliveryAttempt(db, ctx.principal, {
+        stopId: ctx.params.id,
+        outcome: ctx.body.outcome,
+        deliveredGarmentIds: ctx.body.deliveredGarmentIds,
+        recipientProof: ctx.body.recipientProof,
+        reason: ctx.body.reason,
+        key: idempotencyKey(ctx),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      });
+    },
   });
 
   add({
@@ -1227,11 +1335,19 @@ export function buildApp(db: Db) {
       purpose: z.string().min(3).max(60), mimeType: z.string().max(80).optional(),
       sizeBytes: z.number().int().min(0).max(52_428_800).optional(), key: z.string().min(1).optional(),
     }),
-    handler: ctx => registerEvidence(db, ctx.principal, {
-      ownerType: ctx.body.ownerType, ownerId: ctx.body.ownerId, objectKey: ctx.body.objectKey,
-      sha256: ctx.body.sha256, purpose: ctx.body.purpose, mimeType: ctx.body.mimeType,
-      sizeBytes: ctx.body.sizeBytes, key: ctx.body.key ?? idempotencyKey(ctx),
-    }),
+    handler: ctx => {
+      const expectedActor = typeof ctx.request.headers["x-expected-actor"] === "string"
+        ? ctx.request.headers["x-expected-actor"].trim()
+        : "";
+      if (expectedActor && expectedActor !== `${ctx.principal.organizationId}:${ctx.principal.userId}`) {
+        throw new AppError("CONFLICT_VERSION", "ACTOR_SESSION_MISMATCH");
+      }
+      return registerEvidence(db, ctx.principal, {
+        ownerType: ctx.body.ownerType, ownerId: ctx.body.ownerId, objectKey: ctx.body.objectKey,
+        sha256: ctx.body.sha256, purpose: ctx.body.purpose, mimeType: ctx.body.mimeType,
+        sizeBytes: ctx.body.sizeBytes, key: ctx.body.key ?? idempotencyKey(ctx),
+      });
+    },
   });
   add({
     method: "GET", path: "/evidence/:ownerType/:ownerId", summary: "Evidence registered for an order or claim", tags: ["Customer"],
@@ -1264,12 +1380,20 @@ export function buildApp(db: Db) {
       mimeType: z.string().max(80).optional(),
       key: z.string().min(1).optional(),
     }),
-    handler: ctx => uploadEvidence(db, ctx.principal, {
-      evidenceId: ctx.params.id,
-      contentBase64: ctx.body.contentBase64,
-      mimeType: ctx.body.mimeType,
-      key: ctx.body.key ?? idempotencyKey(ctx),
-    }),
+    handler: ctx => {
+      const expectedActor = typeof ctx.request.headers["x-expected-actor"] === "string"
+        ? ctx.request.headers["x-expected-actor"].trim()
+        : "";
+      if (expectedActor && expectedActor !== `${ctx.principal.organizationId}:${ctx.principal.userId}`) {
+        throw new AppError("CONFLICT_VERSION", "ACTOR_SESSION_MISMATCH");
+      }
+      return uploadEvidence(db, ctx.principal, {
+        evidenceId: ctx.params.id,
+        contentBase64: ctx.body.contentBase64,
+        mimeType: ctx.body.mimeType,
+        key: ctx.body.key ?? idempotencyKey(ctx),
+      });
+    },
   });
   add({
     method: "DELETE", path: "/evidence/:id", summary: "Delete evidence asset unless under legal hold", tags: ["Customer", "Support"],
@@ -1321,10 +1445,21 @@ export function buildApp(db: Db) {
   add({
     method: "POST", path: "/dispatch/orders/:id/partner", summary: "Assign custody to a laundry partner", tags: ["Dispatch"],
     params: idSchema,
-    body: z.object({ partnerId: z.uuid(), key: z.string().optional() }),
-    handler: ctx => assignOrderToPartner(db, ctx.principal, {
-      orderId: ctx.params.id, partnerId: ctx.body.partnerId, key: idempotencyKey(ctx),
+    body: z.object({
+      partnerId: z.uuid(),
+      expectedVersion: z.number().int().positive().optional(),
+      expected_version: z.number().int().positive().optional(),
+      key: z.string().optional(),
     }),
+    handler: ctx => {
+      const expectedVersion = parseExpectedVersion(ctx.request, ctx.body);
+      return assignOrderToPartner(db, ctx.principal, {
+        orderId: ctx.params.id,
+        partnerId: ctx.body.partnerId,
+        key: idempotencyKey(ctx),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      });
+    },
   });
   add({
     method: "POST", path: "/dispatch/pickups/assign", summary: "Assign a pickup stop to an active courier shift", tags: ["Dispatch"],

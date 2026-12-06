@@ -155,6 +155,7 @@ export async function recordIntake(db: Db, principal: Principal, input: IntakeIn
       state: "accepted",
     }).returning();
 
+    const now = new Date();
     for (const bag of input.bags) {
       // `containers` is unique per `(organization_id, code)`: a physical bag outlives the order
       // within its tenant, so an existing one in the same organization is reused.
@@ -191,6 +192,7 @@ export async function recordIntake(db: Db, principal: Principal, input: IntakeIn
       await tx.insert(containerAssignments).values({
         organizationId: principal.organizationId,
         containerId: container.id, orderId: input.orderId, sealId: seal.id,
+        assignedAt: now,
       });
       await tx.insert(intakeManifestLines).values({
         manifestId: manifest.id, description: `bag:${bag.containerCode}`, weightGrams: bag.weightGrams,

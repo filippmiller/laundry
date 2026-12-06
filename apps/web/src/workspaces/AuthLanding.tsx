@@ -12,7 +12,7 @@ import {
   Truck,
   UserCheck,
 } from "lucide-react";
-import { api, dt, type DemoConfig } from "../api";
+import { ApiError, api, dt, type DemoConfig } from "../api";
 import { Badge } from "../components/ui/Badge";
 import { formatError, ORDER_STATE_LABELS, ROLE_LABELS, stateLabel } from "../labels";
 
@@ -20,7 +20,7 @@ export type Me = { userId: string; organizationId: string; roles: string[] };
 
 type Props = {
   demo: DemoConfig | null;
-  previewConfig: { previewEnabled: boolean; requiresPreviewKey: boolean };
+  previewConfig: { previewEnabled: boolean; requiresPreviewKey: boolean; previewUnlocked?: boolean };
   onAuthenticated: (me: Me, roleHint?: string) => void;
   notify: (n: { kind: "ok" | "error"; text: string } | null) => void;
 };
@@ -92,8 +92,29 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
 
   // Preview unlock state
   const [previewKey, setPreviewKey] = useState("");
-  const [previewUnlocked, setPreviewUnlocked] = useState(false);
+  const [previewUnlocked, setPreviewUnlocked] = useState(() => Boolean(previewConfig.previewUnlocked));
   const [unlockBusy, setUnlockBusy] = useState(false);
+
+  useEffect(() => {
+    setPreviewUnlocked(Boolean(previewConfig.previewUnlocked));
+  }, [previewConfig.previewUnlocked]);
+
+  useEffect(() => {
+    if (!previewConfig.previewEnabled || !previewConfig.requiresPreviewKey || previewConfig.previewUnlocked) {
+      return;
+    }
+    let cancelled = false;
+    api<{ previewUnlocked?: boolean }>("/preview/config")
+      .then((cfg) => {
+        if (!cancelled && cfg.previewUnlocked) {
+          setPreviewUnlocked(true);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [previewConfig.previewEnabled, previewConfig.requiresPreviewKey, previewConfig.previewUnlocked]);
 
   // OTP state
   const [otpOrgId, setOtpOrgId] = useState<string>(() => demo?.organizationId ?? "");
@@ -166,6 +187,7 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
   async function performDemoLogin(targetPhone: string, targetRole: string) {
     setDemoBusy(true);
     notify(null);
+    const trimmedKey = previewKey.trim();
     try {
       await api("/auth/demo-login", {
         method: "POST",
@@ -173,11 +195,15 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
           phone: targetPhone.trim(),
           roles: [targetRole],
           ...(demo?.organizationId ? { organizationId: demo.organizationId } : {}),
+          ...(trimmedKey ? { previewKey: trimmedKey } : {}),
         },
       });
       const me = await api<Me>("/me");
       onAuthenticated(me, targetRole);
     } catch (err) {
+      if (err instanceof ApiError && (err.code === "PREVIEW_KEY_REQUIRED" || err.status === 403)) {
+        setPreviewUnlocked(false);
+      }
       notify({ kind: "error", text: formatError(err) });
     } finally {
       setDemoBusy(false);

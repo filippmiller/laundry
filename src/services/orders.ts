@@ -14,7 +14,7 @@ import { nextState, type OrderState } from "../domain/order-state.js";
 import { confirmSlot, releaseSlot } from "../domain/slot-reservation.js";
 import { assertAcceptableQuote } from "./quotes.js";
 import { hasActiveCourierOrderEntitlement } from "./courier-entitlement.js";
-import { settlePendingRefundTx } from "./finance.js";
+import { postRevenueRecognitionJournalTx, settlePendingRefundTx } from "./finance.js";
 import type { DeclaredItem } from "../../shared/garment-taxonomy.js";
 
 type QuoteSnapshot = {
@@ -230,6 +230,7 @@ export async function cancelOrder(
     orderId: string;
     reason: string;
     key: string;
+    expectedVersion?: number;
     /** Optional earned/agreed amount to retain for partially rendered services (staff only; defaults to 0). */
     retainedKopeks?: number;
     /** When true, creates `pending` refund obligation(s) without immediate settlement so a worker/retry settles them. */
@@ -254,6 +255,9 @@ export async function cancelOrder(
       SELECT id FROM orders WHERE id = ${input.orderId} AND organization_id = ${principal.organizationId} FOR UPDATE
     `);
     const order = await loadOrder(tx, principal, input.orderId);
+    if (input.expectedVersion !== undefined && order.version !== input.expectedVersion) {
+      throw errors.version(order.version);
+    }
     if (order.lifecycleState === "cancelled") {
       return {
         orderId: order.id,
@@ -266,12 +270,6 @@ export async function cancelOrder(
     }
     // nextState enforces both the lifecycle edge and the role allowed to take it.
     nextState(order.lifecycleState as OrderState, "cancel", principal);
-    const released = await releaseOrderReservations(tx, principal, order.id, input.reason, input.key);
-    const updated = await tx.update(orders).set({
-      lifecycleState: "cancelled", version: sql`${orders.version} + 1`,
-    }).where(and(eq(orders.id, order.id), eq(orders.version, order.version)))
-      .returning({ id: orders.id });
-    if (!updated.length) throw errors.version(order.version);
 
     const activeInvoices = await tx.select().from(customerInvoices).where(and(
       eq(customerInvoices.organizationId, principal.organizationId),
@@ -292,18 +290,18 @@ export async function cancelOrder(
       inArray(paymentIntents.state, ["captured", "partially_refunded", "refunded"]),
     )).orderBy(asc(paymentIntents.createdAt), asc(paymentIntents.id));
 
-    const totalInvoiced = activeInvoices.reduce((acc, inv) => acc + inv.totalKopeks, 0);
-    if (retainedKopeks > 0 && activeInvoices.length > 0 && retainedKopeks > totalInvoiced) {
-      throw new AppError("VALIDATION_ERROR", "RETAINED_EXCEEDS_INVOICE", {
-        retainedKopeks, totalInvoiced,
-      });
-    }
-
     let capturedTotal = 0;
+    let completedRefundsTotal = 0;
     let alreadyCommittedRefunds = 0;
     const intentRefundable = new Map<string, number>();
     for (const intent of intents) {
       capturedTotal += intent.amountKopeks;
+      const [completedSumRow] = await tx.select({ total: sum(refunds.amountKopeks) }).from(refunds).where(and(
+        eq(refunds.organizationId, principal.organizationId),
+        eq(refunds.paymentIntentId, intent.id),
+        eq(refunds.state, "completed"),
+      ));
+      completedRefundsTotal += Number(completedSumRow?.total ?? 0);
       const [refundSumRow] = await tx.select({ total: sum(refunds.amountKopeks) }).from(refunds).where(and(
         eq(refunds.organizationId, principal.organizationId),
         eq(refunds.paymentIntentId, intent.id),
@@ -313,13 +311,37 @@ export async function cancelOrder(
       alreadyCommittedRefunds += committed;
       intentRefundable.set(intent.id, Math.max(0, intent.amountKopeks - committed));
     }
-    const netCaptured = Math.max(0, capturedTotal - alreadyCommittedRefunds);
-    const owedRefundKopeks = Math.max(0, netCaptured - retainedKopeks);
+    const netCaptured = Math.max(0, capturedTotal - completedRefundsTotal);
+    const availableUncommitted = Math.max(0, capturedTotal - alreadyCommittedRefunds);
+
+    if (retainedKopeks > availableUncommitted) {
+      throw new AppError("FINANCIAL_HOLD", "RETAINED_EXCEEDS_CAPTURED", {
+        retainedKopeks, availableUncommitted, netCaptured,
+      });
+    }
+    if (retainedKopeks > 0 && activeInvoices.length === 0) {
+      throw new AppError("FINANCIAL_HOLD", "RETAINED_REQUIRES_INVOICE", { retainedKopeks });
+    }
+    const totalInvoiced = activeInvoices.reduce((acc, inv) => acc + inv.totalKopeks, 0);
+    if (retainedKopeks > 0 && activeInvoices.length > 0 && retainedKopeks > totalInvoiced) {
+      throw new AppError("VALIDATION_ERROR", "RETAINED_EXCEEDS_INVOICE", {
+        retainedKopeks, totalInvoiced,
+      });
+    }
+
+    const released = await releaseOrderReservations(tx, principal, order.id, input.reason, input.key);
+    const updated = await tx.update(orders).set({
+      lifecycleState: "cancelled", version: sql`${orders.version} + 1`,
+    }).where(and(eq(orders.id, order.id), eq(orders.version, order.version)))
+      .returning({ id: orders.id });
+    if (!updated.length) throw errors.version(order.version);
+
+    const owedRefundKopeks = Math.max(0, availableUncommitted - retainedKopeks);
 
     // Separate money movement from service obligation:
     // - Full cancellation (retainedKopeks === 0): void/cancel ALL non-cancelled customer invoices.
-    // - Partial retention (retainedKopeks > 0): reduce the obligation to exactly `retainedKopeks`
-    //   via a credit line on the primary invoice and cancel any extra invoices.
+    // - Partial retention (retainedKopeks > 0): allocate retained amount across active invoices
+    //   without inserting positive credit lines, and cancel any surplus invoices.
     let cancelledInvoices = 0;
     if (retainedKopeks === 0) {
       for (const inv of activeInvoices) {
@@ -327,31 +349,38 @@ export async function cancelOrder(
         cancelledInvoices += 1;
       }
     } else if (activeInvoices.length > 0) {
-      const [primary, ...extras] = activeInvoices;
-      for (const extra of extras) {
-        await tx.update(customerInvoices).set({ state: "cancelled" }).where(eq(customerInvoices.id, extra.id));
-        cancelledInvoices += 1;
+      let remainingToRetain = retainedKopeks;
+      let remainingPaid = Math.max(0, availableUncommitted - owedRefundKopeks);
+      for (const inv of activeInvoices) {
+        if (remainingToRetain <= 0 || inv.totalKopeks <= 0) {
+          await tx.update(customerInvoices).set({ state: "cancelled" }).where(eq(customerInvoices.id, inv.id));
+          cancelledInvoices += 1;
+          continue;
+        }
+        const targetTotal = Math.min(inv.totalKopeks, remainingToRetain);
+        const creditDelta = inv.totalKopeks - targetTotal;
+        if (creditDelta > 0) {
+          await tx.insert(customerInvoiceLines).values({
+            invoiceId: inv.id,
+            kind: "credit",
+            description: `Корректировка обязательства при отмене: ${input.reason}`,
+            quantity: 1,
+            amountKopeks: -creditDelta,
+            tariffVersionId: null,
+            taxMode: "none",
+            source: "cancellation",
+            actorId: principal.userId,
+            consentId: null,
+          });
+        }
+        const paidForInv = Math.min(targetTotal, remainingPaid);
+        remainingPaid -= paidForInv;
+        await tx.update(customerInvoices).set({
+          totalKopeks: targetTotal,
+          state: paidForInv >= targetTotal ? "paid" : "open",
+        }).where(eq(customerInvoices.id, inv.id));
+        remainingToRetain -= targetTotal;
       }
-      const creditDelta = primary.totalKopeks - retainedKopeks;
-      if (creditDelta !== 0) {
-        await tx.insert(customerInvoiceLines).values({
-          invoiceId: primary.id,
-          kind: "credit",
-          description: `Корректировка обязательства при отмене: ${input.reason}`,
-          quantity: 1,
-          amountKopeks: -creditDelta,
-          tariffVersionId: null,
-          taxMode: "none",
-          source: "cancellation",
-          actorId: principal.userId,
-          consentId: null,
-        });
-      }
-      const netPaidAfterRefund = Math.max(0, netCaptured - owedRefundKopeks);
-      await tx.update(customerInvoices).set({
-        totalKopeks: retainedKopeks,
-        state: netPaidAfterRefund >= retainedKopeks ? "paid" : "open",
-      }).where(eq(customerInvoices.id, primary.id));
     }
 
     // Create idempotent refund obligation(s) for any captured funds above `retainedKopeks`.
@@ -394,6 +423,31 @@ export async function cancelOrder(
         ? ("pending" as const)
         : ("completed" as const);
 
+    // Settle customer advances into revenue for captured payments on cancelled orders (refunds
+    // post to the contra-revenue `refunds` account, so recognizing gross captured clears `advances`
+    // and leaves net revenue equal to the retained cancellation amount).
+    const [capturedWithJournal] = await tx.select({ total: sum(paymentIntents.amountKopeks) })
+      .from(paymentIntents)
+      .where(and(
+        eq(paymentIntents.organizationId, principal.organizationId),
+        eq(paymentIntents.orderId, order.id),
+        inArray(paymentIntents.state, ["captured", "partially_refunded", "refunded", "disputed", "chargeback_lost"]),
+        sql`EXISTS (
+          SELECT 1 FROM ledger_journals cap
+          WHERE cap.organization_id = ${paymentIntents.organizationId}
+            AND cap.source_type = 'payment_capture'
+            AND cap.source_id = ${paymentIntents.id}::text
+        )`,
+      ));
+    const recognizedOnCancel = Number(capturedWithJournal?.total ?? 0);
+    if (recognizedOnCancel > 0) {
+      await postRevenueRecognitionJournalTx(tx, {
+        organizationId: principal.organizationId,
+        orderId: order.id,
+        amountKopeks: recognizedOnCancel,
+      });
+    }
+
     await appendEvent(tx, {
       principal, aggregateType: "order", aggregateId: order.id, eventType: "order.cancelled",
       payload: {
@@ -422,7 +476,14 @@ export async function cancelOrder(
 export async function rescheduleOrder(
   db: Db,
   principal: Principal,
-  input: { orderId: string; pickupReservationId: string; deliveryReservationId: string; key: string; now?: Date },
+  input: {
+    orderId: string;
+    pickupReservationId: string;
+    deliveryReservationId: string;
+    key: string;
+    expectedVersion?: number;
+    now?: Date;
+  },
 ) {
   assertRole(principal, "customer", ...ROLE_GROUPS.dispatcher);
   return withIdempotencyFlat(db, {
@@ -435,6 +496,9 @@ export async function rescheduleOrder(
       SELECT id FROM orders WHERE id = ${input.orderId} AND organization_id = ${principal.organizationId} FOR UPDATE
     `);
     const order = await loadOrder(tx, principal, input.orderId);
+    if (input.expectedVersion !== undefined && order.version !== input.expectedVersion) {
+      throw errors.version(order.version);
+    }
     if (order.lifecycleState !== "scheduled") {
       throw new AppError("INVALID_TRANSITION", "ORDER_NOT_RESCHEDULABLE", { state: order.lifecycleState });
     }
@@ -805,7 +869,9 @@ export async function getOrderTimeline(db: Db, principal: Principal, orderId: st
     SELECT event_type, payload_json, created_at FROM outbox_events
     WHERE organization_id = ${principal.organizationId} AND aggregate_type = 'order'
       AND aggregate_id = ${orderId}
-    ORDER BY created_at ASC
+    ORDER BY created_at ASC,
+      CASE WHEN (payload_json->>'version') ~ '^[0-9]+$' THEN (payload_json->>'version')::int ELSE 0 END ASC,
+      id ASC
   `);
   const canSeeInternalBilling = hasRole(
     principal,

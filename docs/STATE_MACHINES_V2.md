@@ -57,3 +57,10 @@ requested→quoted→awaiting_consent→capacity_held→confirmed→fulfilled. q
 - No physical custody handoff without evidence or explicit exception.
 - Each state transition has exactly one domain event and auditable actor.
 - Claim outcome cannot erase original evidence or customer statutory rights.
+
+## Implementation alignment (design v2 vs live code)
+- **Order lifecycle (`src/domain/order-state.ts`)**: `ORDER_TRANSITIONS` implements the 16 states `draft`, `confirmed`, `scheduled`, `pickup_assigned`, `picked_up`, `at_hub`, `partner_received`, `inspection`, `awaiting_approval`, `processing`, `quality_check`, `ready`, `out_for_delivery`, `delivered`, `closed`, and `cancelled`, including operational recovery/exception edges (`fail_pickup`, `ready_for_return`, `return_unprocessed`, `decline_change`, `rewash`, `failed_attempt`).
+- **Planned/overlay transitions not stored as `orders.lifecycle_state` edges**:
+  - `exception` is a UI-projected overlay computed by `projectUiState()` (alongside `claim_open`, `partially_delivered`, `payment_disputed`) when `custodyDisputed` is true, rather than a persisted `orders.lifecycle_state` transition.
+  - `mark_missing` / `mark_damaged` are recorded on `garments.status` (`missing_reported`, `damaged_reported`) and `custody_discrepancies` without changing `orders.lifecycle_state`.
+- **Payment outcomes (`src/services/finance.ts`, `src/services/payment-inbox.ts`)**: `initiated`, `authorized`, `captured`, `partially_refunded`, `refunded`, and `disputed`/`chargeback_lost` are implemented; `chargeback_won` remains a planned design outcome not yet transitioned in `payment-inbox.ts`.

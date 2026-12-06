@@ -478,7 +478,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Track 2B: Orders, Intake, Capac
 
   it("lnd-8vs: suspended/revoked memberships cannot read or mutate any authenticated endpoint", async () => {
     const f = await seedFullOrder(db, { state: "scheduled" });
-    const admin = makePrincipal(f.organizationId, await seedUser(db, f.organizationId), ["platform_admin"]);
+    const adminSession = await login(f.organizationId, `+7999${Math.floor(1e6 + Math.random() * 9e6)}`, ["platform_admin"]);
+    const admin = makePrincipal(f.organizationId, adminSession.userId, ["platform_admin"]);
     const targetSession = await login(f.organizationId, f.phone, ["customer"]);
 
     // Active customer can read their order.

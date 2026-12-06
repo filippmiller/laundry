@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import type { Db } from "../db/client.js";
+import type { Db, Tx } from "../db/client.js";
 import {
   auditEvents, memberships, membershipRoles, partners, sessions, users,
 } from "../db/schema.js";
@@ -147,6 +147,7 @@ export async function grantRole(
     organizationId: principal.organizationId, scope: "admin:grant_role", key: input.key, actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
+    await lockOrgAndVerifyAdminActor(tx, principal);
     const membership = await membershipFor(tx, principal, input.userId);
     await tx.insert(membershipRoles).values({ membershipId: membership.id, role: input.role }).onConflictDoNothing();
     await writeAudit(tx, principal, {
@@ -182,6 +183,28 @@ async function assertNotLastActiveAdmin(
   }
 }
 
+async function lockOrgAndVerifyAdminActor(tx: Tx, principal: Principal) {
+  // Use a transaction-scoped advisory lock rather than `organizations FOR UPDATE`:
+  // `withIdempotencyFlat` inserts into `idempotency_records` first, which holds `FOR KEY SHARE`
+  // on `organizations(id)` via its FK; two concurrent admin calls upgrading `FOR KEY SHARE` to
+  // `FOR UPDATE` would deadlock (`40P01`). A 64-bit advisory lock serializes org admin mutations
+  // cleanly without colliding with FK locks.
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('admin-org:' || ${principal.organizationId}, 0))`);
+  const [actorAdmin] = await tx.select({ membershipId: memberships.id })
+    .from(memberships)
+    .innerJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
+    .where(and(
+      eq(memberships.organizationId, principal.organizationId),
+      eq(memberships.userId, principal.userId),
+      eq(memberships.state, "active"),
+      eq(membershipRoles.role, "platform_admin"),
+    ))
+    .limit(1);
+  if (!actorAdmin) {
+    throw new AppError("FORBIDDEN", "ACTOR_MEMBERSHIP_INACTIVE");
+  }
+}
+
 export async function revokeRole(
   db: Db,
   principal: Principal,
@@ -192,6 +215,7 @@ export async function revokeRole(
     organizationId: principal.organizationId, scope: "admin:revoke_role", key: input.key, actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
+    await lockOrgAndVerifyAdminActor(tx, principal);
     const membership = await membershipFor(tx, principal, input.userId);
     if (input.role === "platform_admin") {
       await assertNotLastActiveAdmin(tx, principal.organizationId, membership.id);
@@ -227,6 +251,7 @@ export async function setMembershipState(
     actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
+    await lockOrgAndVerifyAdminActor(tx, principal);
     const membership = await membershipFor(tx, principal, input.userId);
     if (input.state !== "active") {
       await assertNotLastActiveAdmin(tx, principal.organizationId, membership.id);
@@ -258,6 +283,7 @@ export async function revokeSession(
     organizationId: principal.organizationId, scope: "admin:revoke_session", key: input.key, actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
+    await lockOrgAndVerifyAdminActor(tx, principal);
     const [session] = await tx.select().from(sessions).where(and(
       eq(sessions.id, input.sessionId),
       eq(sessions.organizationId, principal.organizationId),

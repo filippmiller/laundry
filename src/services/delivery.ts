@@ -1,9 +1,9 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, sql, sum } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.js";
 import {
   buildings, claims, containerAssignments, courierShifts, custodyDiscrepancies, custodyEvents, customerAddresses,
-  deliveryAttempts, garments, notifications, orders, partners, quotes, routes, routeStops, serviceWindows,
-  slotReservations, users, vehicles,
+  deliveryAttempts, garments, notifications, orders, partners, paymentIntents, quotes, routes, routeStops,
+  serviceWindows, slotReservations, users, vehicles,
 } from "../db/schema.js";
 import { assertRole, type Principal, ROLE_GROUPS } from "../core/context.js";
 import { AppError, errors } from "../core/errors.js";
@@ -13,6 +13,7 @@ import { nextState, type OrderState } from "../domain/order-state.js";
 import {
   activeCourierStopsFilter, assertCourierStopEntitlement, lockCourierShiftForShare,
 } from "./courier-entitlement.js";
+import { postRevenueRecognitionJournalTx } from "./finance.js";
 
 /**
  * Resolves the canonical stop window from an explicit caller override or the order's active
@@ -128,12 +129,20 @@ export async function assignPickup(
     organizationId: principal.organizationId, scope: "pickup:assign", key: input.key, actorId: principal.userId,
     requestHash: hashRequest(input),
   }, async tx => {
-    // Lock order: courier_shifts (FOR SHARE) before route_stops / orders.
+    // Canonical lock order: courier_shifts (FOR SHARE) -> route_stops (FOR UPDATE) -> orders (FOR UPDATE).
     const shift = await lockCourierShiftForShare(tx, principal.organizationId, input.shiftId);
     if (!shift || shift.state !== "active") throw errors.notFound("shift");
+    await tx.execute(sql`
+      SELECT id FROM route_stops
+      WHERE organization_id = ${principal.organizationId}
+        AND order_id = ${input.orderId}
+        AND state IN ('pending', 'en_route', 'arrived')
+      ORDER BY id
+      FOR UPDATE
+    `);
     const [order] = await tx.select().from(orders).where(and(
       eq(orders.id, input.orderId), eq(orders.organizationId, principal.organizationId),
-    )).limit(1);
+    )).for("update").limit(1);
     if (!order) throw errors.notFound("order");
     const isReassign = order.lifecycleState === "pickup_assigned";
     const to: OrderState = isReassign
@@ -281,12 +290,20 @@ export async function assignDelivery(
     organizationId: principal.organizationId, scope: "delivery:assign", key: input.key, actorId: principal.userId,
     requestHash: hashRequest(input),
   }, async tx => {
-    // Lock order: courier_shifts (FOR SHARE) before route_stops / orders.
+    // Canonical lock order: courier_shifts (FOR SHARE) -> route_stops (FOR UPDATE) -> orders (FOR UPDATE).
     const shift = await lockCourierShiftForShare(tx, principal.organizationId, input.shiftId);
     if (!shift || shift.state !== "active") throw errors.notFound("shift");
+    await tx.execute(sql`
+      SELECT id FROM route_stops
+      WHERE organization_id = ${principal.organizationId}
+        AND order_id = ${input.orderId}
+        AND state IN ('pending', 'en_route', 'arrived')
+      ORDER BY id
+      FOR UPDATE
+    `);
     const [order] = await tx.select().from(orders).where(and(
       eq(orders.id, input.orderId), eq(orders.organizationId, principal.organizationId),
-    )).limit(1);
+    )).for("update").limit(1);
     if (!order) throw errors.notFound("order");
     const isReassign = order.lifecycleState === "out_for_delivery";
     if (!isReassign && order.lifecycleState !== "ready") {
@@ -386,6 +403,7 @@ export type DeliveryAttemptInput = {
   deliveredGarmentIds?: string[];
   recipientProof?: Record<string, unknown>;
   reason?: string;
+  expectedVersion?: number;
   key: string;
 };
 
@@ -396,17 +414,23 @@ export async function recordDeliveryAttempt(db: Db, principal: Principal, input:
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
     const { stop: entitledStop } = await assertCourierStopEntitlement(tx, principal, input.stopId);
-    // Canonical lock order: courier_shifts (FOR SHARE) -> route_stops (FOR UPDATE) -> orders.
+    // Canonical lock order: courier_shifts (FOR SHARE) -> route_stops (FOR UPDATE) -> orders (FOR UPDATE).
     const [stop] = await tx.select().from(routeStops).where(and(
       eq(routeStops.id, entitledStop.id),
       eq(routeStops.organizationId, principal.organizationId),
     )).for("update").limit(1);
     if (!stop) throw errors.notFound("stop");
+    if (stop.kind !== "delivery") {
+      throw new AppError("INVALID_TRANSITION", "STOP_NOT_DELIVERY", { kind: stop.kind });
+    }
     if (stop.state !== "arrived") throw errors.transition(stop.state, "attempt");
     const [order] = await tx.select().from(orders).where(and(
       eq(orders.id, stop.orderId), eq(orders.organizationId, principal.organizationId),
-    )).limit(1);
+    )).for("update").limit(1);
     if (!order) throw errors.notFound("order");
+    if (input.expectedVersion !== undefined && order.version !== input.expectedVersion) {
+      throw errors.version(order.version);
+    }
 
     const allGarments = await tx.select().from(garments).where(and(
       eq(garments.organizationId, principal.organizationId), eq(garments.orderId, order.id),
@@ -449,6 +473,24 @@ export async function recordDeliveryAttempt(db: Db, principal: Principal, input:
       if (!exactSet) {
         throw new AppError("CUSTODY_CONFLICT", "DELIVERY_SET_MISMATCH", {
           required: pendingGarments.length, delivered: outstandingDelivered.length,
+        });
+      }
+    }
+    if (input.outcome === "partial") {
+      if (order.lifecycleState !== "out_for_delivery") {
+        throw new AppError("INVALID_TRANSITION", "ORDER_NOT_OUT_FOR_DELIVERY", { state: order.lifecycleState });
+      }
+      const attemptingGarments = pendingGarments.filter(garment => uniqueDelivered.has(garment.id));
+      const missing = attemptingGarments.filter(garment => garment.status === "missing_reported");
+      if (missing.length > 0) {
+        throw new AppError("CUSTODY_CONFLICT", "MISSING_GARMENTS_CANNOT_BE_DELIVERED", {
+          missingGarmentIds: missing.map(garment => garment.id),
+        });
+      }
+      const unprocessed = attemptingGarments.filter(garment => garment.status === "returned_unprocessed");
+      if (unprocessed.length > 0 && !order.returnReason) {
+        throw new AppError("CUSTODY_CONFLICT", "RETURN_REASON_REQUIRED", {
+          garmentIds: unprocessed.map(garment => garment.id),
         });
       }
     }
@@ -521,6 +563,10 @@ export async function recordDeliveryAttempt(db: Db, principal: Principal, input:
         isNull(containerAssignments.unassignedAt),
       ));
     } else if (input.outcome === "partial") {
+      const [bumped] = await tx.update(orders).set({ version: order.version + 1 })
+        .where(and(eq(orders.id, order.id), eq(orders.version, order.version)))
+        .returning({ id: orders.id });
+      if (!bumped) throw errors.version(order.version);
       for (const id of deliveredIds) {
         await tx.update(garments).set({ status: "delivered" }).where(eq(garments.id, id));
       }
@@ -532,6 +578,12 @@ export async function recordDeliveryAttempt(db: Db, principal: Principal, input:
         ))
         .returning({ id: routeStops.id });
       if (!completedStop) throw errors.version(stop.version);
+      // Allocate recovery sequence after existing stops on this route to avoid unique (route_id, sequence) collisions.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('route-seq:' || ${stop.routeId}, 0))`);
+      const [maxSeqRow] = await tx.select({
+        maxSeq: sql<number>`COALESCE(MAX(${routeStops.sequence}), 0)`,
+      }).from(routeStops).where(eq(routeStops.routeId, stop.routeId));
+      const recoverySequence = Number(maxSeqRow?.maxSeq ?? 0) + 1;
       // A partial delivery leaves the order open and creates an actionable reattempt stop.
       const [recovery] = await tx.insert(routeStops).values({
         organizationId: principal.organizationId,
@@ -539,7 +591,7 @@ export async function recordDeliveryAttempt(db: Db, principal: Principal, input:
         orderId: order.id,
         buildingId: stop.buildingId,
         kind: "delivery",
-        sequence: stop.sequence + 1,
+        sequence: recoverySequence,
         state: "pending",
         assignedCourierId: stop.assignedCourierId,
         windowStart: stop.windowStart,
@@ -581,7 +633,7 @@ export async function closeOrder(db: Db, principal: Principal, input: { orderId:
   }, async tx => {
     const [order] = await tx.select().from(orders).where(and(
       eq(orders.id, input.orderId), eq(orders.organizationId, principal.organizationId),
-    )).limit(1);
+    )).for("update").limit(1);
     if (!order) throw errors.notFound("order");
     const orderGarments = await tx.select({ id: garments.id, status: garments.status }).from(garments).where(and(
       eq(garments.organizationId, principal.organizationId),
@@ -622,6 +674,33 @@ export async function closeOrder(db: Db, principal: Principal, input: { orderId:
       .where(and(eq(orders.id, order.id), eq(orders.version, order.version)))
       .returning({ id: orders.id });
     if (!closed) throw errors.version(order.version);
+    await tx.execute(sql`
+      SELECT id FROM payment_intents
+      WHERE order_id = ${order.id} AND organization_id = ${principal.organizationId}
+      ORDER BY created_at ASC, id ASC
+      FOR UPDATE
+    `);
+    const [capturedTotals] = await tx.select({ total: sum(paymentIntents.amountKopeks) })
+      .from(paymentIntents)
+      .where(and(
+        eq(paymentIntents.organizationId, principal.organizationId),
+        eq(paymentIntents.orderId, order.id),
+        inArray(paymentIntents.state, ["captured", "partially_refunded", "refunded", "disputed", "chargeback_lost"]),
+        sql`EXISTS (
+          SELECT 1 FROM ledger_journals cap
+          WHERE cap.organization_id = ${paymentIntents.organizationId}
+            AND cap.source_type = 'payment_capture'
+            AND cap.source_id = ${paymentIntents.id}::text
+        )`,
+      ));
+    const grossCaptured = Number(capturedTotals?.total ?? 0);
+    if (grossCaptured > 0) {
+      await postRevenueRecognitionJournalTx(tx, {
+        organizationId: order.organizationId,
+        orderId: order.id,
+        amountKopeks: grossCaptured,
+      });
+    }
     await tx.update(containerAssignments).set({ unassignedAt: new Date() }).where(and(
       eq(containerAssignments.organizationId, principal.organizationId),
       eq(containerAssignments.orderId, order.id),

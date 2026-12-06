@@ -6,7 +6,7 @@ import {
 } from "../db/schema.js";
 import type { Role } from "../core/context.js";
 import { AppError, errors } from "../core/errors.js";
-import { PREVIEW_TENANT_NAME, previewRoles } from "../core/preview.js";
+import { PREVIEW_TENANT_NAME, isPreviewProfileEnabled, previewRoles } from "../core/preview.js";
 import { ensureOrganization, hashToken, verifyPreviewKey } from "./auth.js";
 
 export { PREVIEW_TENANT_NAME, previewRoles };
@@ -231,16 +231,18 @@ export async function verifyOtpChallenge(
 }
 
 /**
- * Unlocks the isolated demo preview. The surface only exists outside production, the key is
- * checked against the server side secret, the identity must be a seeded demo member of the demo
- * tenant, the role must be on the server side allowlist and every attempt is written to the audit
- * log.
+ * Unlocks the isolated demo preview. Available outside production or when the isolated
+ * preview profile is explicitly enabled; the key is checked against the server side secret,
+ * the identity must be a seeded demo member of the demo tenant, the role must be on the
+ * server side allowlist and every attempt is written to the audit log.
  */
 export async function unlockPreviewAccess(
   db: Db,
   input: { key: string; organizationId?: string; phone?: string; role?: string; requestId?: string },
 ) {
-  if (process.env.NODE_ENV === "production") throw new AppError("NOT_FOUND");
+  if (process.env.NODE_ENV === "production" && !isPreviewProfileEnabled()) {
+    throw new AppError("NOT_FOUND");
+  }
   if (!verifyPreviewKey(input.key)) throw new AppError("FORBIDDEN", "PREVIEW_KEY_INVALID");
 
   const [tenant] = await db.select().from(organizations)
@@ -250,8 +252,13 @@ export async function unlockPreviewAccess(
 
   const allowedRoles = previewRoles();
   let userId: string | null = null;
+  let membershipId: string | null = null;
   if (input.phone) {
-    const [membership] = await db.select({ userId: memberships.userId, state: memberships.state })
+    const [membership] = await db.select({
+      id: memberships.id,
+      userId: memberships.userId,
+      state: memberships.state,
+    })
       .from(memberships)
       .innerJoin(users, eq(users.id, memberships.userId))
       .where(and(eq(memberships.organizationId, tenant.id), eq(users.phone, input.phone)))
@@ -259,6 +266,7 @@ export async function unlockPreviewAccess(
     if (!membership) throw new AppError("FORBIDDEN", "PREVIEW_IDENTITY_NOT_ALLOWED");
     if (membership.state !== "active") throw errors.forbidden("preview identity is not active");
     userId = membership.userId;
+    membershipId = membership.id;
   }
 
   let role: Role | undefined;
@@ -267,6 +275,19 @@ export async function unlockPreviewAccess(
       throw new AppError("FORBIDDEN", "PREVIEW_ROLE_NOT_ALLOWED");
     }
     role = input.role as Role;
+  }
+
+  if (membershipId && role) {
+    const [heldRole] = await db.select({ role: membershipRoles.role })
+      .from(membershipRoles)
+      .where(and(
+        eq(membershipRoles.membershipId, membershipId),
+        eq(membershipRoles.role, role),
+      ))
+      .limit(1);
+    if (!heldRole) {
+      throw new AppError("FORBIDDEN", "PREVIEW_ROLE_NOT_ALLOWED");
+    }
   }
 
   let sessionToken: string | null = null;

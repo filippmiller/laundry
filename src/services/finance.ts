@@ -29,6 +29,7 @@ const ACCOUNTS = [
   ["payment_fees", "Комиссия эквайринга"],
   ["refunds", "Возвраты"],
   ["claims_expense", "Расходы по претензиям"],
+  ["chargebacks", "Чарджбэки"],
 ] as const;
 
 export async function ensureLedgerAccounts(db: Db | Tx, organizationId: string) {
@@ -126,6 +127,45 @@ export async function postRefundJournalTx(
       { accountCode: "clearing", creditKopeks: input.amountKopeks },
     ],
     reversalOf: input.reversalOf,
+  });
+}
+
+export async function postRevenueRecognitionJournalTx(
+  tx: Tx,
+  input: { organizationId: string; orderId: string; amountKopeks: number; sourceId?: string; description?: string },
+) {
+  if (input.amountKopeks <= 0) return null;
+  const sourceId = input.sourceId ?? input.orderId;
+  const existing = await findExistingJournal(tx, input.organizationId, "revenue_recognition", sourceId);
+  if (existing) return existing.id;
+  return postJournal(tx, {
+    organizationId: input.organizationId,
+    sourceType: "revenue_recognition",
+    sourceId,
+    description: input.description ?? `Признание выручки по заказу ${input.orderId}`,
+    lines: [
+      { accountCode: "advances", debitKopeks: input.amountKopeks },
+      { accountCode: "revenue", creditKopeks: input.amountKopeks },
+    ],
+  });
+}
+
+export async function postChargebackJournalTx(
+  tx: Tx,
+  input: { organizationId: string; orderId: string; paymentIntentId: string; amountKopeks: number; description?: string },
+) {
+  if (input.amountKopeks <= 0) return null;
+  const existing = await findExistingJournal(tx, input.organizationId, "chargeback", input.paymentIntentId);
+  if (existing) return existing.id;
+  return postJournal(tx, {
+    organizationId: input.organizationId,
+    sourceType: "chargeback",
+    sourceId: input.paymentIntentId,
+    description: input.description ?? `Чарджбэк по платежу ${input.paymentIntentId} (заказ ${input.orderId})`,
+    lines: [
+      { accountCode: "chargebacks", debitKopeks: input.amountKopeks },
+      { accountCode: "clearing", creditKopeks: input.amountKopeks },
+    ],
   });
 }
 
@@ -329,6 +369,21 @@ export async function capturePayment(
       amountKopeks: input.amountKopeks,
       description: `Оплата заказа ${order.publicNumber}`,
     });
+    if (order.lifecycleState === "closed") {
+      const priorRecognition = await findExistingJournal(
+        tx,
+        principal.organizationId,
+        "revenue_recognition",
+        order.id,
+      );
+      await postRevenueRecognitionJournalTx(tx, {
+        organizationId: principal.organizationId,
+        orderId: order.id,
+        sourceId: priorRecognition ? `${order.id}:${intent.id}` : order.id,
+        amountKopeks: input.amountKopeks,
+        description: `Признание выручки при доплате по закрытому заказу ${order.publicNumber}`,
+      });
+    }
     await tx.insert(fiscalReceipts).values({
       organizationId: principal.organizationId,
       invoiceId: invoice.id,
@@ -1655,7 +1710,13 @@ export async function listChargebacks(
         orderPublicNumber: orders.publicNumber,
         provider: paymentIntents.provider,
         providerIntentId: paymentIntents.providerIntentId,
-        amountKopeks: paymentIntents.amountKopeks,
+        amountKopeks: sql<number>`GREATEST(0, ${paymentIntents.amountKopeks} - COALESCE((
+          SELECT SUM(${refunds.amountKopeks})
+          FROM ${refunds}
+          WHERE ${refunds.paymentIntentId} = ${paymentIntents.id}
+            AND ${refunds.organizationId} = ${paymentIntents.organizationId}
+            AND ${refunds.state} = 'completed'
+        ), 0))::bigint`,
         state: paymentIntents.state,
         idempotencyKey: paymentIntents.idempotencyKey,
         createdAt: paymentIntents.createdAt,
@@ -1687,7 +1748,10 @@ export async function listChargebacks(
     : null;
 
   return {
-    items: pageRows.map(entry => entry.row),
+    items: pageRows.map(entry => ({
+      ...entry.row,
+      amountKopeks: Number(entry.row.amountKopeks),
+    })),
     nextCursor,
     hasMore,
     totalCount: Number(countRow?.count ?? 0),

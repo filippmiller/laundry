@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Building2,
@@ -17,6 +17,7 @@ import {
 } from "../labels";
 import { ChronometryPanel, ChurnPanel, ItemMixPanel } from "./analytics-panels";
 import { PickupQueuePanel, StuckOrdersPanel, escalationCapabilities } from "./ops-panels";
+import { createRequestGeneration, type RequestGeneration } from "./request-generation";
 import { Badge, type BadgeTone } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { Card, CardBody, CardHeader } from "../components/ui/Card";
@@ -237,7 +238,11 @@ export function DispatcherWorkspace({
   const [orders, setOrders] = useState<ScopedOrder[]>([]);
   const [capacityDrift, setCapacityDrift] = useState<CapacityMismatch[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const generationRef = useRef<RequestGeneration | null>(null);
+  if (generationRef.current === null) generationRef.current = createRequestGeneration();
+  const generation = generationRef.current;
   const [busyAction, setBusyAction] = useState<"pickup" | "partner" | "delivery" | null>(null);
 
   const [pickupOrderId, setPickupOrderId] = useState("");
@@ -267,7 +272,9 @@ export function DispatcherWorkspace({
   }
 
   const fetchData = useCallback(async () => {
+    const token = generation.beginFresh();
     setRefreshing(true);
+    setLoadError(null);
     try {
       const [overview, metricsData, orderRows, reconciliationRows] = await Promise.all([
         api<DispatchOverview>("/dispatch/overview"),
@@ -275,21 +282,29 @@ export function DispatcherWorkspace({
         api<ScopedOrder[]>("/orders"),
         api<CapacityMismatch[]>("/dispatch/capacity-reconciliation"),
       ]);
+      if (!generation.isCurrent(token)) return;
       setData(overview);
       setMetrics(metricsData);
       setOrders(orderRows);
       setCapacityDrift(Array.isArray(reconciliationRows) ? reconciliationRows : []);
+      setLoadError(null);
       setRefreshNonce(n => n + 1);
     } catch (error) {
-      notify({ kind: "error", text: `Ошибка загрузки данных: ${formatError(error)}` });
+      if (!generation.isCurrent(token)) return;
+      const message = `Ошибка загрузки данных: ${formatError(error)}`;
+      setLoadError(message);
+      notify({ kind: "error", text: message });
     } finally {
-      setRefreshing(false);
+      if (generation.isCurrent(token)) {
+        setRefreshing(false);
+      }
     }
-  }, [notify]);
+  }, [generation, notify]);
 
   useEffect(() => {
     void fetchData();
-  }, [fetchData]);
+    return () => generation.invalidate();
+  }, [fetchData, generation]);
 
   const activeShifts = useMemo(
     () => (data?.shifts ?? []).filter(shift => shift.state === "active"),
@@ -466,6 +481,27 @@ export function DispatcherWorkspace({
   }
 
   if (!data || !metrics) {
+    if (loadError) {
+      return (
+        <div className="workspace-grid">
+          <div className="alert-banner" role="alert">
+            <div className="u-flex-1">
+              <strong>Не удалось загрузить диспетчерский пульт</strong>
+              <div>{loadError}</div>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              leadingIcon={<RefreshCw size={16} aria-hidden="true" />}
+              disabled={refreshing}
+              onClick={() => void fetchData()}
+            >
+              {refreshing ? "Обновляем…" : "Повторить"}
+            </Button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="workspace-grid">
         <p className="muted">Загрузка…</p>
