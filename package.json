@@ -27,9 +27,11 @@
     "verify:wave8": "node scripts/verify-wave8.mjs",
     "verify:wave8:ui": "node scripts/verify-wave8-ui.mjs",
     "verify:wave9:mounted": "node scripts/verify-wave9-mounted.mjs",
+    "verify:wave11:crossbrowser": "node scripts/verify-wave11-crossbrowser.mjs",
     "verify:mobile": "node scripts/verify-mobile-layout.mjs",
     "db:seed": "tsx src/scripts/seed-demo.ts",
     "db:drill": "tsx scripts/upgrade-restore-drill.ts",
+    "db:drill:0031": "tsx scripts/verify-upgrade-0030-to-0031.ts",
     "guard:hygiene": "node scripts/guard-repo-hygiene.mjs"
   },
   "dependencies": {

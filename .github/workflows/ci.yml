@@ -56,6 +56,11 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-16
           npm run db:drill
+      - name: Populated 0030->0031 historical ledger upgrade and restore drill
+        env:
+          DRILL_DATABASE_URL: postgres://laundry:laundry_test_only@127.0.0.1:5432/laundry_test
+          DRILL_REQUIRE_PG_DUMP: "true"
+        run: npm run db:drill:0031
 
   smoke:
     needs: quality
@@ -81,7 +86,7 @@ jobs:
           node-version: "24"
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps chromium webkit
       - run: npm run web:build
       - name: Start API with disposable PostgreSQL
         run: |
@@ -117,6 +122,13 @@ jobs:
           APP_URL: http://127.0.0.1:3000
       - name: Wave 9 mounted behavioral & negative-control suite (Chromium)
         run: npm run verify:wave9:mounted
+      - name: Wave 11 cross-browser actor-scoped offline evidence suite (Chromium + WebKit)
+        timeout-minutes: 8
+        run: npm run verify:wave11:crossbrowser
+        env:
+          VERIFY_SPAWN_APP: "1"
+          VERIFY_API_PORT: "3128"
+          RECEIPT_OUT: temp/ci-artifacts/verify-wave11-crossbrowser.json
       - name: Write CI provenance summary
         if: always()
         run: |
@@ -145,6 +157,7 @@ jobs:
           if-no-files-found: warn
           path: |
             temp/ci-artifacts/ci-provenance.json
+            temp/ci-artifacts/verify-wave11-crossbrowser.json
             docs/evidence/wave7/
             docs/evidence/wave8/
             docs/evidence/wave9/

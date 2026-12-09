@@ -19,11 +19,12 @@ import {
   enqueueEvidence,
   evidenceQueueAvailable,
   getActiveEvidenceActorKey,
-  LEGACY_QUARANTINE_ACTOR_KEY,
+  listLegacyQuarantinedEvidence,
   listQueuedEvidence,
   markEvidenceAttempt,
   registerEvidenceUploadAbort,
   removeQueuedEvidence,
+  subscribeActiveEvidenceActorKey,
   type QueuedEvidence,
 } from "./evidence-offline-queue";
 import {
@@ -198,6 +199,17 @@ function buildObjectKey(ownerType: EvidenceOwnerType, ownerId: string, fileName:
   return `evidence/${ownerType}/${ownerId}/${Date.now()}-${safeName}`.slice(0, 300);
 }
 
+function buildStableQueuedObjectKey(
+  row: Pick<QueuedEvidence, "id" | "ownerType" | "ownerId" | "fileName">,
+): string {
+  const safeName =
+    (row.fileName || "file")
+      .replace(/[^a-zA-Z0-9._-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 80) || "file";
+  return `evidence/${row.ownerType}/${row.ownerId}/queued-${row.id}-${safeName}`.slice(0, 300);
+}
+
 export function EvidenceUploader({
   ownerType,
   ownerId,
@@ -222,6 +234,9 @@ export function EvidenceUploader({
   );
   const activeOwnerRef = useRef({ ownerType, ownerId, ownerKey: currentOwnerKey });
   const requestGenRef = useRef(0);
+  const selectingFilesRef = useRef(false);
+  const inFlightFlushIdsRef = useRef(new Set<string>());
+  const [selectingFiles, setSelectingFiles] = useState(false);
 
   const [assetsState, setAssetsState] = useState<{ ownerKey: string; items: EvidenceAssetItem[] }>({
     ownerKey: currentOwnerKey,
@@ -397,6 +412,7 @@ export function EvidenceUploader({
     signal: AbortSignal | undefined,
     targetActorKey: string | undefined,
     stableKeys?: { objectKey?: string; registerKey?: string; uploadKey?: string },
+    purposeOverride?: string,
   ) => {
     const ensureUploadActive = () => {
       if (signal?.aborted || currentActorKey() !== targetActorKey) {
@@ -418,7 +434,7 @@ export function EvidenceUploader({
         ownerId: targetOwnerId,
         objectKey,
         sha256,
-        purpose,
+        purpose: purposeOverride ?? purpose,
         mimeType,
         sizeBytes,
         ...(stableKeys?.registerKey ? { key: stableKeys.registerKey } : {}),
@@ -445,19 +461,41 @@ export function EvidenceUploader({
     return evidenceId;
   }, [purpose, currentActorKey]);
 
-  /** Puts files into the on-device queue; returns how many were accepted. */
+  /** Puts files into the on-device queue; returns queued count and any per-file failures. */
   const queueFiles = async (
     files: File[],
     targetOwnerType: EvidenceOwnerType,
     targetOwnerId: string,
     targetActorKey: string | undefined,
-  ): Promise<number> => {
-    if (!evidenceQueueAvailable()) return 0;
+  ): Promise<{ queued: number; failed: Array<{ fileName: string; reason: string }> }> => {
+    if (!evidenceQueueAvailable()) {
+      return {
+        queued: 0,
+        failed: files.map(file => ({
+          fileName: file.name,
+          reason: "Локальная очередь IndexedDB недоступна в этом браузере.",
+        })),
+      };
+    }
     let queued = 0;
+    const failed: Array<{ fileName: string; reason: string }> = [];
     for (const file of files) {
-      if (currentActorKey() !== targetActorKey) break;
-      if (!ALLOWED_MIME_SET.has(file.type)) continue;
-      if (file.size <= 0 || file.size > MAX_EVIDENCE_BYTES) continue;
+      if (currentActorKey() !== targetActorKey) {
+        failed.push({ fileName: file.name, reason: "сессия пользователя изменилась" });
+        continue;
+      }
+      if (!ALLOWED_MIME_SET.has(file.type)) {
+        failed.push({ fileName: file.name, reason: "неподдерживаемый формат (допустимы JPEG, PNG, WebP, PDF)" });
+        continue;
+      }
+      if (file.size <= 0) {
+        failed.push({ fileName: file.name, reason: "файл пустой" });
+        continue;
+      }
+      if (file.size > MAX_EVIDENCE_BYTES) {
+        failed.push({ fileName: file.name, reason: "размер превышает 15 МБ" });
+        continue;
+      }
       try {
         await enqueueEvidence({
           ...(targetActorKey ? { actorKey: targetActorKey } : {}),
@@ -471,12 +509,11 @@ export function EvidenceUploader({
           objectKey: buildObjectKey(targetOwnerType, targetOwnerId, file.name),
         }, targetActorKey);
         queued += 1;
-      } catch {
-        // A browser that refuses IndexedDB cannot queue: the file is simply lost, and the
-        // upload error below tells the truth about it.
+      } catch (err) {
+        failed.push({ fileName: file.name, reason: formatError(err) });
       }
     }
-    return queued;
+    return { queued, failed };
   };
 
   /**
@@ -497,7 +534,7 @@ export function EvidenceUploader({
       const [rows, legacyRows] = await Promise.all([
         listQueuedEvidence(ownerType, ownerId, targetActorKey),
         targetActorKey
-          ? listQueuedEvidence(ownerType, ownerId, LEGACY_QUARANTINE_ACTOR_KEY)
+          ? listLegacyQuarantinedEvidence(ownerType, ownerId, purpose)
           : Promise.resolve([]),
       ]);
       // The courier may have opened another order or logged out while the queue was read.
@@ -509,20 +546,28 @@ export function EvidenceUploader({
       setQueueView(prev => ({ ...prev, ownerKey: targetOwnerKey, items: [] }));
       setLegacyQuarantinedItems([]);
     }
-  }, [ownerType, ownerId, currentOwnerKey, currentActorKey]);
+  }, [ownerType, ownerId, purpose, currentOwnerKey, currentActorKey]);
 
   const handleClaimLegacyQuarantined = useCallback(async () => {
     const targetActorKey = currentActorKey();
     if (!ownerType || !ownerId || !targetActorKey) return;
-    await claimLegacyQuarantinedEvidence(ownerType, ownerId, targetActorKey);
-    await refreshQueue();
-  }, [ownerType, ownerId, currentActorKey, refreshQueue]);
+    try {
+      await claimLegacyQuarantinedEvidence(ownerType, ownerId, targetActorKey, purpose);
+      await refreshQueue();
+    } catch (err) {
+      notify({ kind: "error", text: formatError(err) });
+    }
+  }, [ownerType, ownerId, purpose, currentActorKey, refreshQueue, notify]);
 
   const handleDiscardLegacyQuarantined = useCallback(async () => {
     if (!ownerType || !ownerId) return;
-    await discardLegacyQuarantinedEvidence(ownerType, ownerId);
-    await refreshQueue();
-  }, [ownerType, ownerId, refreshQueue]);
+    try {
+      await discardLegacyQuarantinedEvidence(ownerType, ownerId, purpose);
+      await refreshQueue();
+    } catch (err) {
+      notify({ kind: "error", text: formatError(err) });
+    }
+  }, [ownerType, ownerId, purpose, refreshQueue, notify]);
 
   /**
    * Keeps the accepted photos on screen for a moment, so the courier sees them leave the queue.
@@ -559,6 +604,7 @@ export function EvidenceUploader({
     const abortController = new AbortController();
     const unregisterAbort = registerEvidenceUploadAbort(abortController);
     const isStopped = () => abortController.signal.aborted || !isSameActor();
+    const uploaded: QueuedEvidence[] = [];
     try {
       let rows: QueuedEvidence[] = [];
       try {
@@ -572,12 +618,17 @@ export function EvidenceUploader({
         return;
       }
       const pending = new Set(evidencePendingIds(rows));
-      const uploaded: QueuedEvidence[] = [];
       const failed: QueuedEvidence[] = [];
       for (const row of rows) {
         if (isStopped()) break;
         if (!pending.has(row.id)) continue;
-        setQueueView(prev => ({ ...prev, inFlightIds: [...prev.inFlightIds, row.id] }));
+        if (inFlightFlushIdsRef.current.has(row.id)) continue;
+        inFlightFlushIdsRef.current.add(row.id);
+        let rowUploaded = false;
+        setQueueView(prev => ({
+          ...prev,
+          inFlightIds: prev.inFlightIds.includes(row.id) ? prev.inFlightIds : [...prev.inFlightIds, row.id],
+        }));
         try {
           await uploadEvidenceFile(
             row.blob,
@@ -589,11 +640,13 @@ export function EvidenceUploader({
             abortController.signal,
             flushActorKey,
             {
-              objectKey: row.objectKey ?? buildObjectKey(row.ownerType as EvidenceOwnerType, row.ownerId, row.fileName),
+              objectKey: row.objectKey ?? buildStableQueuedObjectKey(row),
               registerKey: row.registerKey ?? `ev-reg:${row.id}`,
               uploadKey: row.uploadKey ?? `ev-up:${row.id}`,
             },
+            row.purpose,
           );
+          rowUploaded = true;
           uploaded.push(row);
         } catch (err) {
           if (isStopped() || (err instanceof DOMException && err.name === "AbortError")) break;
@@ -604,6 +657,9 @@ export function EvidenceUploader({
           if (!isPerFileRejection(err)) break;
           // The server refused this file alone, so the next photo still has to go.
         } finally {
+          if (!rowUploaded) {
+            inFlightFlushIdsRef.current.delete(row.id);
+          }
           if (isSameActor()) {
             setQueueView(prev => ({ ...prev, inFlightIds: prev.inFlightIds.filter(id => id !== row.id) }));
           }
@@ -634,6 +690,9 @@ export function EvidenceUploader({
         });
       }
     } finally {
+      for (const row of uploaded) {
+        inFlightFlushIdsRef.current.delete(row.id);
+      }
       unregisterAbort();
     }
   }, [ownerType, ownerId, currentActorKey, refreshQueue, loadAssets, notify, uploadEvidenceFile, markQueueSent]);
@@ -641,6 +700,19 @@ export function EvidenceUploader({
   useEffect(() => {
     void refreshQueue();
   }, [refreshQueue]);
+
+  useEffect(() => {
+    return subscribeActiveEvidenceActorKey(() => {
+      setQueueView({
+        ownerKey: currentOwnerKey,
+        items: [],
+        inFlightIds: [],
+        sentByOwner: {},
+      });
+      setLegacyQuarantinedItems([]);
+      void refreshQueue();
+    });
+  }, [currentOwnerKey, refreshQueue]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -666,16 +738,21 @@ export function EvidenceUploader({
 
   /** Sends one photo of the queue again and tells the courier what came of it. */
   const retryQueuedEvidence = async (row: EvidenceQueueRow) => {
+    if (inFlightFlushIdsRef.current.has(row.id)) return;
     if (!evidenceRetryIds(queue.items).includes(row.id)) return;
     const record = queue.items.find(item => item.id === row.id);
     if (!record) return;
+    inFlightFlushIdsRef.current.add(row.id);
     const targetOwnerKey = currentOwnerKey;
     const targetActorKey = currentActorKey();
     const isSameActor = () => currentActorKey() === targetActorKey;
     const abortController = new AbortController();
     const unregisterAbort = registerEvidenceUploadAbort(abortController);
     const isStopped = () => abortController.signal.aborted || !isSameActor();
-    setQueueView(prev => ({ ...prev, inFlightIds: [...prev.inFlightIds, row.id] }));
+    setQueueView(prev => ({
+      ...prev,
+      inFlightIds: prev.inFlightIds.includes(row.id) ? prev.inFlightIds : [...prev.inFlightIds, row.id],
+    }));
     try {
       await uploadEvidenceFile(
         record.blob,
@@ -687,10 +764,11 @@ export function EvidenceUploader({
         abortController.signal,
         targetActorKey,
         {
-          objectKey: record.objectKey ?? buildObjectKey(record.ownerType as EvidenceOwnerType, record.ownerId, record.fileName),
+          objectKey: record.objectKey ?? buildStableQueuedObjectKey(record),
           registerKey: record.registerKey ?? `ev-reg:${record.id}`,
           uploadKey: record.uploadKey ?? `ev-up:${record.id}`,
         },
+        record.purpose,
       );
       await removeQueuedEvidence([record.id]).catch(() => undefined);
       if (isStopped()) return;
@@ -708,6 +786,7 @@ export function EvidenceUploader({
       if (isStopped() || activeOwnerRef.current.ownerKey !== targetOwnerKey) return;
       notify({ kind: "error", text: `Не удалось отправить «${record.fileName}»: ${message}` });
     } finally {
+      inFlightFlushIdsRef.current.delete(row.id);
       unregisterAbort();
       if (isSameActor()) {
         setQueueView(prev => ({ ...prev, inFlightIds: prev.inFlightIds.filter(id => id !== row.id) }));
@@ -735,132 +814,166 @@ export function EvidenceUploader({
   };
 
   const handleFilesSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const fileList = event.target.files;
+    if (selectingFilesRef.current) return;
+    const inputEl = event.currentTarget;
+    const fileList = inputEl.files;
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
-    event.target.value = "";
-
-    if (!ownerId) {
-      notify({ kind: "error", text: "Не выбран объект для привязки доказательства." });
-      return;
-    }
-
-    if (typeof crypto === "undefined" || !crypto.subtle || typeof crypto.subtle.digest !== "function") {
-      notify({
-        kind: "error",
-        text: "Браузер не поддерживает Web Crypto API (crypto.subtle) для расчёта SHA-256. Откройте приложение по HTTPS или на localhost.",
-      });
-      return;
-    }
-
-    const targetOwnerType = ownerType;
-    const targetOwnerId = ownerId;
-    const targetOwnerKey = evidenceOwnerKey(targetOwnerType, targetOwnerId);
-    const targetActorKey = currentActorKey();
-    const isSameOwner = () =>
-      activeOwnerRef.current.ownerKey === targetOwnerKey && currentActorKey() === targetActorKey;
-
-    // No network in the stairwell: the photo is kept on the device and uploaded when the
-    // connection returns, instead of being lost with the page.
-    if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      const queued = await queueFiles(files, targetOwnerType, targetOwnerId, targetActorKey);
-      if (queued > 0 && isSameOwner()) {
-        notify({
-          kind: "ok",
-          text: `Сети нет: файлов сохранено в очереди — ${queued}. Они уйдут автоматически, когда связь появится.`,
-        });
-        await refreshQueue();
-      }
-      return;
-    }
-
-    const { generation, abortController } = startEvidenceUploadBatch(targetOwnerKey, files.length);
-    const unregisterAbort = registerEvidenceUploadAbort(abortController);
-    const isCancelled = () => abortController.signal.aborted || currentActorKey() !== targetActorKey;
-    let uploadedCount = 0;
+    selectingFilesRef.current = true;
+    setSelectingFiles(true);
+    let shouldClearInput = true;
 
     try {
-      for (const file of files) {
-        if (isCancelled()) return;
-        if (!ALLOWED_MIME_SET.has(file.type)) {
-          const msg = `Файл «${file.name}»: неподдерживаемый формат. Допустимы JPEG, PNG, WebP и PDF.`;
-          setEvidenceUploadError(targetOwnerKey, msg);
-          if (isSameOwner()) notify({ kind: "error", text: msg });
-          continue;
-        }
-        if (file.size <= 0) {
-          const msg = `Файл «${file.name}» пустой и не может быть загружен.`;
-          setEvidenceUploadError(targetOwnerKey, msg);
-          if (isSameOwner()) notify({ kind: "error", text: msg });
-          continue;
-        }
-        if (file.size > MAX_EVIDENCE_BYTES) {
-          const msg = `Файл «${file.name}» превышает максимальный размер 15 МБ.`;
-          setEvidenceUploadError(targetOwnerKey, msg);
-          if (isSameOwner()) notify({ kind: "error", text: msg });
-          continue;
-        }
-
-        try {
-          await uploadEvidenceFile(
-            file,
-            file.name,
-            file.type,
-            file.size,
-            targetOwnerType,
-            targetOwnerId,
-            abortController.signal,
-            targetActorKey,
-          );
-        } catch (err) {
-          if (isCancelled() || (err instanceof DOMException && err.name === "AbortError")) return;
-          // A network failure must not throw the photo away: it goes to the local queue.
-          if (isNetworkFailure(err)) {
-            const queued = await queueFiles([file], targetOwnerType, targetOwnerId, targetActorKey);
-            if (queued > 0) {
-              await refreshQueue();
-              if (isSameOwner()) {
-                notify({
-                  kind: "ok",
-                  text: "Связь пропала: файл сохранён на устройстве и уйдёт автоматически.",
-                });
-              }
-              continue;
-            }
-          }
-          throw err;
-        }
-        if (isCancelled()) return;
-
-        uploadedCount += 1;
-      }
-
-      if (uploadedCount > 0 && !isCancelled() && isSameOwner()) {
-        await loadAssets({ reportErrorToast: true });
-        if (isCancelled() || !isSameOwner()) return;
-        notify({
-          kind: "ok",
-          text:
-            uploadedCount === 1
-              ? "Файл доказательства загружен и проверен по SHA-256."
-              : `Загружено и проверено файлов: ${uploadedCount}.`,
-        });
-      }
-    } catch (err) {
-      if (isCancelled() || (err instanceof DOMException && err.name === "AbortError")) {
+      if (!ownerId) {
+        notify({ kind: "error", text: "Не выбран объект для привязки доказательства." });
         return;
       }
-      const msg = formatError(err);
-      setEvidenceUploadError(targetOwnerKey, msg);
-      if (isSameOwner()) {
-        await loadAssets().catch(() => {});
-        if (isSameOwner()) {
-          notify({ kind: "error", text: msg });
+
+      if (typeof crypto === "undefined" || !crypto.subtle || typeof crypto.subtle.digest !== "function") {
+        notify({
+          kind: "error",
+          text: "Браузер не поддерживает Web Crypto API (crypto.subtle) для расчёта SHA-256. Откройте приложение по HTTPS или на localhost.",
+        });
+        return;
+      }
+
+      const targetOwnerType = ownerType;
+      const targetOwnerId = ownerId;
+      const targetOwnerKey = evidenceOwnerKey(targetOwnerType, targetOwnerId);
+      const targetActorKey = currentActorKey();
+      const isSameOwner = () =>
+        activeOwnerRef.current.ownerKey === targetOwnerKey && currentActorKey() === targetActorKey;
+
+      // No network in the stairwell: the photo is kept on the device and uploaded when the
+      // connection returns, instead of being lost with the page.
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        const { queued, failed } = await queueFiles(files, targetOwnerType, targetOwnerId, targetActorKey);
+        if (failed.length > 0) {
+          shouldClearInput = false;
+          if (isSameOwner()) {
+            const failedSummary = failed.map(item => `«${item.fileName}» (${item.reason})`).join(", ");
+            notify({
+              kind: "error",
+              text:
+                queued > 0
+                  ? `В очередь сохранено файлов: ${queued}. Не удалось сохранить ${failed.length}: ${failedSummary}.`
+                  : `Не удалось сохранить в офлайн-очередь (${failed.length}): ${failedSummary}.`,
+            });
+            if (queued > 0) {
+              await refreshQueue();
+            }
+          }
+        } else if (queued > 0 && isSameOwner()) {
+          notify({
+            kind: "ok",
+            text: `Сети нет: файлов сохранено в очереди — ${queued}. Они уйдут автоматически, когда связь появится.`,
+          });
+          await refreshQueue();
         }
+        return;
+      }
+
+      const { generation, abortController } = startEvidenceUploadBatch(targetOwnerKey, files.length);
+      const unregisterAbort = registerEvidenceUploadAbort(abortController);
+      const isCancelled = () => abortController.signal.aborted || currentActorKey() !== targetActorKey;
+      let uploadedCount = 0;
+
+      try {
+        for (const file of files) {
+          if (isCancelled()) return;
+          if (!ALLOWED_MIME_SET.has(file.type)) {
+            const msg = `Файл «${file.name}»: неподдерживаемый формат. Допустимы JPEG, PNG, WebP и PDF.`;
+            setEvidenceUploadError(targetOwnerKey, msg);
+            if (isSameOwner()) notify({ kind: "error", text: msg });
+            continue;
+          }
+          if (file.size <= 0) {
+            const msg = `Файл «${file.name}» пустой и не может быть загружен.`;
+            setEvidenceUploadError(targetOwnerKey, msg);
+            if (isSameOwner()) notify({ kind: "error", text: msg });
+            continue;
+          }
+          if (file.size > MAX_EVIDENCE_BYTES) {
+            const msg = `Файл «${file.name}» превышает максимальный размер 15 МБ.`;
+            setEvidenceUploadError(targetOwnerKey, msg);
+            if (isSameOwner()) notify({ kind: "error", text: msg });
+            continue;
+          }
+
+          try {
+            await uploadEvidenceFile(
+              file,
+              file.name,
+              file.type,
+              file.size,
+              targetOwnerType,
+              targetOwnerId,
+              abortController.signal,
+              targetActorKey,
+            );
+          } catch (err) {
+            if (isCancelled() || (err instanceof DOMException && err.name === "AbortError")) return;
+            // A network failure must not throw the photo away: it goes to the local queue.
+            if (isNetworkFailure(err)) {
+              const { queued, failed } = await queueFiles([file], targetOwnerType, targetOwnerId, targetActorKey);
+              if (queued > 0) {
+                await refreshQueue();
+                if (isSameOwner()) {
+                  notify({
+                    kind: "ok",
+                    text: "Связь пропала: файл сохранён на устройстве и уйдёт автоматически.",
+                  });
+                }
+                continue;
+              }
+              if (failed.length > 0) {
+                shouldClearInput = false;
+                throw new Error(`Не удалось сохранить «${failed[0].fileName}» в очередь: ${failed[0].reason}`);
+              }
+            }
+            throw err;
+          }
+          if (isCancelled()) return;
+
+          uploadedCount += 1;
+        }
+
+        if (uploadedCount > 0 && !isCancelled() && isSameOwner()) {
+          await loadAssets({ reportErrorToast: true });
+          if (isCancelled() || !isSameOwner()) return;
+          notify({
+            kind: "ok",
+            text:
+              uploadedCount === 1
+                ? "Файл доказательства загружен и проверен по SHA-256."
+                : `Загружено и проверено файлов: ${uploadedCount}.`,
+          });
+        }
+      } catch (err) {
+        if (isCancelled() || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        shouldClearInput = false;
+        const msg = formatError(err);
+        setEvidenceUploadError(targetOwnerKey, msg);
+        if (isSameOwner()) {
+          await loadAssets().catch(() => {});
+          if (isSameOwner()) {
+            notify({ kind: "error", text: msg });
+          }
+        }
+      } finally {
+        unregisterAbort();
+        finishEvidenceUploadBatch(targetOwnerKey, generation);
       }
     } finally {
-      unregisterAbort();
-      finishEvidenceUploadBatch(targetOwnerKey, generation);
+      selectingFilesRef.current = false;
+      setSelectingFiles(false);
+      // Clear after reading file bytes: WebKit invalidates File handles the moment `input.value = ""` runs.
+      // Preserve selection when offline enqueue failed so the user does not lose the file selection silently.
+      if (shouldClearInput) {
+        inputEl.value = "";
+      }
     }
   };
 
@@ -912,7 +1025,7 @@ export function EvidenceUploader({
               type="file"
               accept={ALLOWED_MIME_TYPES.join(",")}
               multiple
-              disabled={uploading || !ownerId}
+              disabled={uploading || selectingFiles || !ownerId}
               onChange={e => void handleFilesSelected(e)}
             />
             <input className="u-hidden"
@@ -921,7 +1034,7 @@ export function EvidenceUploader({
               type="file"
               accept="image/jpeg,image/png,image/webp"
               capture="environment"
-              disabled={uploading || !ownerId}
+              disabled={uploading || selectingFiles || !ownerId}
               onChange={e => void handleFilesSelected(e)}
             />
             <Button
@@ -929,7 +1042,7 @@ export function EvidenceUploader({
               variant="secondary"
               size="sm"
               leadingIcon={<Camera size={15} aria-hidden="true" />}
-              disabled={!ownerId}
+              disabled={selectingFiles || !ownerId}
               onClick={() => cameraInputRef.current?.click()}
             >
               Снять фото
@@ -939,7 +1052,7 @@ export function EvidenceUploader({
               variant="secondary"
               size="sm"
               leadingIcon={<Upload size={15} aria-hidden="true" />}
-              disabled={!ownerId}
+              disabled={selectingFiles || !ownerId}
               onClick={() => fileInputRef.current?.click()}
             >
               {uploading ? `Загрузка (${uploadingCount})...` : "Загрузить фото / PDF"}

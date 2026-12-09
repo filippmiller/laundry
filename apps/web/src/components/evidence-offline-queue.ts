@@ -14,6 +14,14 @@ export const LEGACY_QUARANTINE_ACTOR_KEY = "__legacy_quarantine__";
 
 let activeActorKey: string | undefined;
 const activeUploadControllers = new Set<AbortController>();
+const activeActorListeners = new Set<() => void>();
+
+export function subscribeActiveEvidenceActorKey(listener: () => void): () => void {
+  activeActorListeners.add(listener);
+  return () => {
+    activeActorListeners.delete(listener);
+  };
+}
 
 export function registerEvidenceUploadAbort(controller: AbortController): () => void {
   if (controller.signal.aborted) {
@@ -37,10 +45,16 @@ export function abortActiveEvidenceUploads(): void {
 
 export function setActiveEvidenceActorKey(actorKey: string | undefined): void {
   const nextActorKey = actorKey?.trim() ? actorKey.trim() : undefined;
-  if (activeActorKey !== undefined && activeActorKey !== nextActorKey) {
+  const changed = activeActorKey !== nextActorKey;
+  if (activeActorKey !== undefined && changed) {
     abortActiveEvidenceUploads();
   }
   activeActorKey = nextActorKey;
+  if (changed) {
+    for (const listener of [...activeActorListeners]) {
+      listener();
+    }
+  }
 }
 
 export function getActiveEvidenceActorKey(): string | undefined {
@@ -60,6 +74,8 @@ export type QueuedEvidence = {
   sizeBytes: number;
   /** The bytes themselves. */
   blob: Blob;
+  /** Raw byte buffer persisted in IndexedDB (WebKit rejects File/Blob in IDB structured clone). */
+  bytes?: ArrayBuffer;
   createdAt: string;
   attempts: number;
   lastError?: string | null;
@@ -121,23 +137,58 @@ export function evidenceQueueAvailable(): boolean {
   return typeof indexedDB !== "undefined";
 }
 
+type StoredQueuedEvidence = Omit<QueuedEvidence, "blob" | "bytes"> & {
+  blob?: Blob;
+  bytes?: ArrayBuffer | Uint8Array;
+};
+
+function hydrateQueuedEvidence(row: StoredQueuedEvidence): QueuedEvidence {
+  if (row.blob instanceof Blob) {
+    return row as QueuedEvidence;
+  }
+  const type = row.mimeType || "application/octet-stream";
+  const blob = row.bytes instanceof ArrayBuffer
+    ? new Blob([row.bytes], { type })
+    : row.bytes instanceof Uint8Array
+      ? new Blob([new Uint8Array(row.bytes)], { type })
+      : new Blob([], { type });
+  const normalizedBytes = row.bytes instanceof ArrayBuffer
+    ? row.bytes
+    : row.bytes instanceof Uint8Array
+      ? new Uint8Array(row.bytes).buffer
+      : undefined;
+  return {
+    ...row,
+    bytes: normalizedBytes,
+    blob,
+  };
+}
+
 export async function enqueueEvidence(
   entry: Omit<QueuedEvidence, "id" | "createdAt" | "attempts">,
   actorKey?: string,
 ): Promise<QueuedEvidence> {
-  const resolvedActorKey = actorKey ?? entry.actorKey ?? activeActorKey;
-  const record: QueuedEvidence = {
+  const resolvedActorKey = (actorKey ?? entry.actorKey ?? activeActorKey)?.trim() || undefined;
+  if (!resolvedActorKey) {
+    throw new Error("Cannot enqueue offline evidence without an active actorKey");
+  }
+  const bytes = entry.bytes ?? await entry.blob.arrayBuffer();
+  const id = newId();
+  const createdAt = new Date().toISOString();
+  const storedRecord: StoredQueuedEvidence = {
     ...entry,
-    ...(resolvedActorKey ? { actorKey: resolvedActorKey } : {}),
-    id: newId(),
-    createdAt: new Date().toISOString(),
+    actorKey: resolvedActorKey,
+    id,
+    createdAt,
     attempts: 0,
+    bytes,
   };
+  delete storedRecord.blob;
   const db = await openDb();
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE, "readwrite");
-      tx.objectStore(STORE).put(record);
+      tx.objectStore(STORE).put(storedRecord);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
@@ -145,7 +196,14 @@ export async function enqueueEvidence(
   } finally {
     db.close();
   }
-  return record;
+  return {
+    ...entry,
+    actorKey: resolvedActorKey,
+    id,
+    createdAt,
+    attempts: 0,
+    bytes,
+  };
 }
 
 export async function listQueuedEvidence(
@@ -160,12 +218,16 @@ export async function listQueuedEvidence(
     return [];
   }
   const db = await openDb();
-  let rows: QueuedEvidence[] = [];
+  let rows: StoredQueuedEvidence[] = [];
   try {
-    rows = await new Promise<QueuedEvidence[]>((resolve, reject) => {
+    rows = await new Promise<StoredQueuedEvidence[]>((resolve, reject) => {
       const tx = db.transaction(STORE, "readonly");
-      const request = tx.objectStore(STORE).getAll();
-      request.onsuccess = () => resolve((request.result as QueuedEvidence[]) ?? []);
+      const store = tx.objectStore(STORE);
+      const request =
+        resolvedActorKey !== undefined && !options?.includeAll
+          ? store.index("actorKey").getAll(IDBKeyRange.only(resolvedActorKey))
+          : store.getAll();
+      request.onsuccess = () => resolve((request.result as StoredQueuedEvidence[]) ?? []);
       request.onerror = () => reject(request.error);
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
@@ -177,6 +239,7 @@ export async function listQueuedEvidence(
     .filter(row => (ownerType ? row.ownerType === ownerType : true))
     .filter(row => (ownerId ? row.ownerId === ownerId : true))
     .filter(row => (resolvedActorKey !== undefined ? row.actorKey === resolvedActorKey : true))
+    .map(hydrateQueuedEvidence)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
@@ -229,20 +292,54 @@ export async function markEvidenceAttempt(id: string, error: string | null): Pro
   }
 }
 
-/** Reassigns quarantined pre-upgrade (v1) records for a given owner to the current actor. */
+/** Lists quarantined pre-upgrade (v1) records, optionally filtered by owner and purpose. */
+export async function listLegacyQuarantinedEvidence(
+  ownerType?: string,
+  ownerId?: string,
+  purpose?: string,
+): Promise<QueuedEvidence[]> {
+  if (!evidenceQueueAvailable()) return [];
+  const db = await openDb();
+  let rows: StoredQueuedEvidence[] = [];
+  try {
+    rows = await new Promise<StoredQueuedEvidence[]>((resolve, reject) => {
+      const tx = db.transaction(STORE, "readonly");
+      const request = tx
+        .objectStore(STORE)
+        .index("actorKey")
+        .getAll(IDBKeyRange.only(LEGACY_QUARANTINE_ACTOR_KEY));
+      request.onsuccess = () => resolve((request.result as StoredQueuedEvidence[]) ?? []);
+      request.onerror = () => reject(request.error);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+  return rows
+    .filter(row => (ownerType ? row.ownerType === ownerType : true))
+    .filter(row => (ownerId ? row.ownerId === ownerId : true))
+    .filter(row => (!purpose || row.purpose === purpose))
+    .map(hydrateQueuedEvidence)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+/** Reassigns quarantined pre-upgrade (v1) records for a given owner (and optional purpose) to the current actor. */
 export async function claimLegacyQuarantinedEvidence(
   ownerType: "order" | "claim" | "custody_event",
   ownerId: string,
   targetActorKey: string,
+  purpose?: string,
 ): Promise<number> {
-  if (!evidenceQueueAvailable() || !targetActorKey) return 0;
+  const resolvedActorKey = targetActorKey.trim();
+  if (!evidenceQueueAvailable() || !resolvedActorKey) return 0;
   const db = await openDb();
   let claimed = 0;
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE, "readwrite");
       const store = tx.objectStore(STORE);
-      const cursorReq = store.openCursor();
+      const cursorReq = store.index("actorKey").openCursor(IDBKeyRange.only(LEGACY_QUARANTINE_ACTOR_KEY));
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result;
         if (!cursor) return;
@@ -252,8 +349,9 @@ export async function claimLegacyQuarantinedEvidence(
           && value.actorKey === LEGACY_QUARANTINE_ACTOR_KEY
           && value.ownerType === ownerType
           && value.ownerId === ownerId
+          && (!purpose || value.purpose === purpose)
         ) {
-          cursor.update({ ...value, actorKey: targetActorKey });
+          cursor.update({ ...value, actorKey: resolvedActorKey });
           claimed += 1;
         }
         cursor.continue();
@@ -269,10 +367,11 @@ export async function claimLegacyQuarantinedEvidence(
   return claimed;
 }
 
-/** Atomically deletes only still-quarantined pre-upgrade (v1) records for a given owner. */
+/** Atomically deletes only still-quarantined pre-upgrade (v1) records for a given owner (and optional purpose). */
 export async function discardLegacyQuarantinedEvidence(
   ownerType: "order" | "claim" | "custody_event",
   ownerId: string,
+  purpose?: string,
 ): Promise<number> {
   if (!evidenceQueueAvailable()) return 0;
   const db = await openDb();
@@ -281,7 +380,7 @@ export async function discardLegacyQuarantinedEvidence(
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE, "readwrite");
       const store = tx.objectStore(STORE);
-      const cursorReq = store.openCursor();
+      const cursorReq = store.index("actorKey").openCursor(IDBKeyRange.only(LEGACY_QUARANTINE_ACTOR_KEY));
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result;
         if (!cursor) return;
@@ -291,6 +390,7 @@ export async function discardLegacyQuarantinedEvidence(
           && value.actorKey === LEGACY_QUARANTINE_ACTOR_KEY
           && value.ownerType === ownerType
           && value.ownerId === ownerId
+          && (!purpose || value.purpose === purpose)
         ) {
           cursor.delete();
           removed += 1;

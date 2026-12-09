@@ -162,6 +162,5 @@ export function resetEvidenceUploadStore(): void {
     }
   }
   ownerEntries.clear();
-  nextBatchGeneration = 0;
   notifyListeners();
 }

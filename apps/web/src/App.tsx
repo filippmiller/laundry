@@ -19,7 +19,11 @@ import {
 } from "./scroll-restoration";
 import { Shell } from "./components/Shell";
 import { Router } from "./components/Router";
-import { abortActiveEvidenceUploads, setActiveEvidenceActorKey } from "./components/evidence-offline-queue";
+import {
+  abortActiveEvidenceUploads,
+  getActiveEvidenceActorKey,
+  setActiveEvidenceActorKey,
+} from "./components/evidence-offline-queue";
 import { resetEvidenceUploadStore } from "./components/evidence-upload-store";
 import { Button } from "./components/ui";
 import { AuthLanding } from "./workspaces/AuthLanding";
@@ -767,7 +771,11 @@ function App() {
   }, [me]);
 
   function handleAuthenticated(nextMe: Me, roleHint?: string) {
-    setActiveEvidenceActorKey(actorKeyFor(nextMe));
+    const nextActorKey = actorKeyFor(nextMe);
+    if (nextActorKey !== getActiveEvidenceActorKey()) {
+      resetEvidenceUploadStore();
+    }
+    setActiveEvidenceActorKey(nextActorKey);
     setPendingLogoutStorage(false);
     setPendingLogout(false);
     setLogoutError(null);
