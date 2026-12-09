@@ -88,10 +88,30 @@ describe("Wave 11 runtime safety", () => {
 
       expect(outcome.ok).toBe(true);
       expect(outcome.heartbeat.lastSuccessAt).toBe(now.toISOString());
+      expect(outcome.heartbeat.lastOrgErrors).toBe(0);
       expect(outcome.heartbeat.lastFailureAt).toBeNull();
     });
 
-    it("records failure without renewing lastSuccessAt when orgErrors or globalStageErrors > 0", () => {
+    it("renews lastSuccessAt and records lastOrgErrors when orgErrors > 0 and globalStageErrors === 0", () => {
+      const filePath = tempHeartbeatFile();
+      const prevAt = new Date("2026-12-06T11:55:00.000Z");
+      recordCycleSuccess(buildHeartbeat({ expired: 2 }, prevAt).lastSuccessSummary!, prevAt, filePath);
+      const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+      const now = new Date("2026-12-06T12:00:00.000Z");
+      const outcome = recordCycleOutcome({ expired: 1, orgErrors: 2, globalStageErrors: 0 }, now, filePath);
+
+      expect(outcome.ok).toBe(true);
+      const stored = readHeartbeat(filePath);
+      expect(stored?.lastSuccessAt).toBe(now.toISOString());
+      expect(stored?.lastOrgErrors).toBe(2);
+      expect(stored?.lastFailureAt).toBeNull();
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("2 org error(s)"),
+      );
+    });
+
+    it("records failure without renewing lastSuccessAt when globalStageErrors > 0", () => {
       const filePath = tempHeartbeatFile();
       const prevAt = new Date("2026-12-06T11:55:00.000Z");
       recordCycleSuccess(buildHeartbeat({ expired: 2 }, prevAt).lastSuccessSummary!, prevAt, filePath);

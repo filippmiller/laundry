@@ -3,7 +3,7 @@
 **AS-OF 2026-12-06, post-`2d362ff` (Wave 11 remediation on `main` following audit `LND-FULL-2026-12-06`).**
 
 - Canonical task tracker: Beads (`bd list --status=open`, `bd show <id>`).
-- Current full-repo audit record: [`docs/audits/full-audit-2026-12-06/09_final-report.md`](docs/audits/full-audit-2026-12-06/09_final-report.md).
+- Historical full-repo audit record: audit `LND-FULL-2026-12-06` (base `2d362ff`).
 - Historical PR #3 dual audit record: [`docs/reports/PR3_INDEPENDENT_REVIEW.md`](docs/reports/PR3_INDEPENDENT_REVIEW.md).
 - Historical PR #3 scenario register (not current `main` coverage): [`docs/coverage/PR3_SCENARIO_STATUS.json`](docs/coverage/PR3_SCENARIO_STATUS.json) and [`docs/coverage/PR3_SCENARIO_EXECUTION.csv`](docs/coverage/PR3_SCENARIO_EXECUTION.csv).
 
@@ -13,13 +13,13 @@
 | --- | --- | --- |
 | Schema & migrations | **86 tables** across **15 schema files**, **32 SQL migrations (`0000`–`0031`)** | `src/db/schema/01-identity.ts`–`15-escalations.ts`, `drizzle/0000`–`0031` |
 | HTTP API surface | **140 mounted routes** under `/api/v1`, generated OpenAPI 3.1 | `src/api/server.ts`, `GET /api/v1/openapi.json` |
-| Test suite & CI | **92+ test files** (`test/`), `.github/workflows/ci.yml` (`quality` + `smoke` on PostgreSQL 16) | `test/**`, `.github/workflows/ci.yml` |
+| Test suite & CI | **94 test files** (`test/`), `.github/workflows/ci.yml` (`quality` + `smoke` on PostgreSQL 16) | `test/**`, `.github/workflows/ci.yml` |
 | Remediation Beads | Canonical status via `bd list --status=open` (owner-only gates `lnd-9l7`, `lnd-5me`, `lnd-8ev` remain open) | `.beads/issues.jsonl` |
 | Web UI & accessibility | `apps/web` React 19 SPA, UI primitive system (`apps/web/src/components/ui/`), WCAG 2.2 AA, lazy workspace code-splitting | `docs/UI_SYSTEM.md`, `apps/web/src/workspaces/registry.ts` |
 | Browser & viewport gates | Playwright E2E smoke (`scripts/smoke-e2e.mjs`), mobile/tablet/print layout check (`scripts/verify-mobile-ui.mjs`), Wave 7/8/9 verification | `.github/workflows/ci.yml` |
 
 > [!NOTE]
-> The Wave 1–4B entries below document the historical 2026-11-19 PR #3 baseline (`83 tables / 25 migrations 0000–0024`); Waves 5–11 expanded the repository to **86 tables across 15 schema files**, **32 migrations (`0000`–`0031`)**, **140 mounted routes**, and **92+ test files**.
+> The Wave 1–4B entries below document the historical 2026-11-19 PR #3 baseline (`83 tables / 25 migrations 0000–0024`); Waves 5–11 expanded the repository to **86 tables across 15 schema files**, **32 migrations (`0000`–`0031`)**, **140 mounted routes**, and **94 test files**.
 
 ## Remediation waves completed
 
@@ -30,7 +30,7 @@
 5. **Group C — Reliability & Infra (`8ceb503`):** Legal hold release trigger repair (`0023`), evidence upload/tombstone/retention pipeline, per-event transactional payment inbox, outbox backoff/DLQ, `SIMULATION_ONLY` routing gate, PG16 restore drill in CI (`lnd-ek8`, `lnd-ikt`, `lnd-pfj`, `lnd-0g5`, `lnd-wzt`, `lnd-23v`).
 6. **Scenario Execution Wave (`388ddee`):** Executed 30/36 cross-role journeys + adversarial business edge cases + API/OpenAPI contract sync, updating `PR3_SCENARIO_STATUS.json` (`lnd-2c0`).
 7. **Wave 4B Dual Red-Team Remediation (`b6ae600`):** Closed all 20 P0/P1 findings from independent `pro` + OpenAI Codex `gpt-6.2-sol` review (concurrency locks, partial delivery recovery, pickup stop completion on handoff, evidence ownership/order-scope/tombstones, backfill `0024`, inbox/outbox stale-processing lease reclaim, `GET /orders` ordering, `Router` `demo === null`, supplemental invoice payment, `smoke-e2e.mjs` toast selectors).
-8. **Waves 5–11 (`2d362ff` + Wave 11):** Added `courier_devices`, `order_escalations`, `support_message_drafts`, legal-hold tombstone guards, outbox activity indexing, `RequestGeneration` stale-response guards across workspaces, preview-grant signed cookie & `If-Match`/`expectedVersion` enforcement, actor-scoped offline evidence queue isolation, and documentation truth alignment (**86 tables across 15 schema files**, **32 migrations `0000`–`0031`**, **140 routes**, **92+ test files**).
+8. **Waves 5–11 (`2d362ff` + Wave 11):** Added `courier_devices`, `order_escalations`, `support_message_drafts`, legal-hold tombstone guards, outbox activity indexing, `RequestGeneration` stale-response guards across workspaces, preview-grant signed cookie & `If-Match`/`expectedVersion` enforcement, actor-scoped offline evidence queue isolation, and documentation truth alignment (**86 tables across 15 schema files**, **32 migrations `0000`–`0031`**, **140 routes**, **94 test files**).
 
 ## Remaining open gates (external / owner-only)
 
