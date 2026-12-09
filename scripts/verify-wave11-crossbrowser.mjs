@@ -454,59 +454,6 @@ async function seedV1EvidenceDatabase(page, { browserName, records }) {
   );
 }
 
-async function injectLegacyQuarantineRecord(page, { id, ownerType, ownerId, purpose, fileName, pngBytes }) {
-  await page.evaluate(
-    ({ dbName, dbVersion, storeName, record, bytes }) =>
-      new Promise((resolvePromise, reject) => {
-        const req = indexedDB.open(dbName, dbVersion);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains(storeName)) {
-            const store = db.createObjectStore(storeName, { keyPath: "id" });
-            store.createIndex("actorKey", "actorKey", { unique: false });
-          }
-        };
-        req.onsuccess = () => {
-          const db = req.result;
-          const tx = db.transaction(storeName, "readwrite");
-          const rawBytes = new Uint8Array(bytes).buffer;
-          tx.objectStore(storeName).put({
-            ...record,
-            bytes: rawBytes,
-          });
-          tx.oncomplete = () => {
-            db.close();
-            resolvePromise();
-          };
-          tx.onerror = () => {
-            db.close();
-            reject(tx.error);
-          };
-        };
-        req.onerror = () => reject(req.error);
-      }),
-    {
-      dbName: EVIDENCE_DB_NAME,
-      dbVersion: EVIDENCE_DB_VERSION,
-      storeName: EVIDENCE_STORE,
-      record: {
-        id,
-        actorKey: LEGACY_QUARANTINE_ACTOR_KEY,
-        ownerType,
-        ownerId,
-        purpose,
-        fileName,
-        mimeType: "image/png",
-        sizeBytes: pngBytes.length,
-        createdAt: new Date().toISOString(),
-        attempts: 0,
-        objectKey: `evidence/${ownerType}/${ownerId}/${Date.now()}-${fileName}`,
-      },
-      bytes: Array.from(pngBytes),
-    },
-  );
-}
-
 async function dismissToastIfVisible(page) {
   const closeToast = page.locator('button[aria-label="Закрыть уведомление"]').first();
   if (await closeToast.isVisible().catch(() => false)) {
@@ -629,10 +576,62 @@ async function setBrowserOffline(context, page, engine, offline) {
   }, offline);
 }
 
+function collectSourceIdentity() {
+  const tryGit = args => {
+    try {
+      return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    gitHeadSha: tryGit(["rev-parse", "HEAD"]),
+    gitTreeSha: tryGit(["rev-parse", "HEAD^{tree}"]),
+    githubRunId: process.env.GITHUB_RUN_ID ?? null,
+    githubRunAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
+    githubRef: process.env.GITHUB_REF ?? null,
+    githubSha: process.env.GITHUB_SHA ?? null,
+    githubJob: process.env.GITHUB_JOB ?? null,
+  };
+}
+
+function extractSessionCookie(res) {
+  const setCookies = typeof res.headers.getSetCookie === "function"
+    ? res.headers.getSetCookie()
+    : [res.headers.get("set-cookie")].filter(Boolean);
+  for (const header of setCookies) {
+    const pair = header.split(";")[0]?.trim();
+    if (pair && pair.includes("=")) return pair;
+  }
+  return "";
+}
+
+async function apiJson(baseUrl, path, { method = "GET", cookie, body, headers = {} } = {}) {
+  const res = await fetch(`${baseUrl}/api/v1${path}`, {
+    method,
+    headers: {
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+      ...headers,
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const json = await res.json().catch(() => null);
+  return { status: res.status, cookie: extractSessionCookie(res), json };
+}
+
+async function fetchOrderEvidenceAssets(page, orderId) {
+  return page.evaluate(async targetOrderId => {
+    const res = await fetch(`/api/v1/evidence/order/${targetOrderId}`, { credentials: "include" });
+    const data = await res.json().catch(() => []);
+    return Array.isArray(data) ? data : (Array.isArray(data?.assets) ? data.assets : []);
+  }, orderId);
+}
+
 // ---------------------------------------------------------------------------
 // Per-engine Wave 11 offline evidence suite
 // ---------------------------------------------------------------------------
-async function runEngineSuite(baseUrl, engine) {
+async function runEngineSuite(baseUrl, engine, engineIndex) {
   const browser = await engine.browserType.launch({ headless: true });
   const context = await browser.newContext(engine.contextOptions);
   let page = await context.newPage();
@@ -661,10 +660,11 @@ async function runEngineSuite(baseUrl, engine) {
   const fileName = `evidence-${tag}.png`;
 
   try {
-    // 1. Seed demo tenant and resolve two demo actors in the same organization.
+    // 1. Seed demo tenant and resolve demo actors in the same organization.
     let orgId;
     let courierUser;
     let customerUser;
+    let dispatcherUser;
     await runCheck(tag, "seed demo tenant & resolve actors", async () => {
       const seedRes = await context.request.post(`${baseUrl}/api/v1/dev/seed`, { data: {} });
       assert.equal(seedRes.status(), 200, `POST /dev/seed returned ${seedRes.status()}`);
@@ -673,10 +673,12 @@ async function runEngineSuite(baseUrl, engine) {
       assert.ok(orgId, "seed response missing organizationId");
       courierUser = seedBody.demoUsers?.find(u => u.role === "courier");
       customerUser = seedBody.demoUsers?.find(u => u.role === "customer");
+      dispatcherUser = seedBody.demoUsers?.find(u => u.role === "dispatcher");
       assert.ok(courierUser?.phone, "courier demo user missing");
       assert.ok(customerUser?.phone, "customer demo user missing");
+      assert.ok(dispatcherUser?.phone, "dispatcher demo user missing");
       assert.notEqual(courierUser.phone, customerUser.phone);
-      return `org=${orgId.slice(0, 8)}, actorA=${courierUser.phone}(courier), actorB=${customerUser.phone}(customer)`;
+      return `org=${orgId.slice(0, 8)}, actorA=${courierUser.phone}(courier), actorB=${customerUser.phone}(customer), dispatcher=${dispatcherUser.phone}`;
     });
 
     // 2. Sign in Actor A (Courier) via real UI and verify <EvidenceUploader /> is mounted.
@@ -940,8 +942,206 @@ async function runEngineSuite(baseUrl, engine) {
       return `registerKey=${expectedRegisterKey}, uploadKey=${expectedUploadKey}, verified=${expectedVerifiedCount}, sha256=${pngSha256.slice(0, 12)}...`;
     });
 
-    // 6. Real IndexedDB v1 -> v2 Upgrade & Purpose-Scoped Legacy Quarantine Check.
-    await runCheck(tag, "real IDB v1->v2 upgrade quarantines legacy rows with purpose isolation + claim & discard", async () => {
+    // 6. Online -> response-loss -> offline queue fallback -> idempotent retry (L11R2-F02).
+    await runCheck(tag, "online response-loss after register and upload commit preserves stable keys with zero duplicates", async () => {
+      // Subcase 6a: drop response AFTER POST /api/v1/evidence commits on PostgreSQL.
+      const assetsBeforeRegDrop = await fetchOrderEvidenceAssets(page, actorAOrderId);
+      const regDropPng = makeTestPng(`wave11-f02-regdrop-${tag}-${Date.now()}`);
+      const regDropSha = createHash("sha256").update(regDropPng).digest("hex");
+      const regDropFileName = `f02-regdrop-${tag}.png`;
+      let initialRegDropMeta = null;
+      let regDropFaultInjected = false;
+
+      const regDropHandler = async route => {
+        const req = route.request();
+        if (!regDropFaultInjected && req.method() === "POST" && new URL(req.url()).pathname === "/api/v1/evidence") {
+          regDropFaultInjected = true;
+          const headers = req.headers();
+          const body = req.postDataJSON();
+          const upstream = await route.fetch();
+          assert.equal(upstream.status(), 200, `expected real POST /evidence commit 200 before abort, got ${upstream.status()}`);
+          const upstreamJson = await upstream.json();
+          initialRegDropMeta = {
+            evidenceId: upstreamJson.evidenceId,
+            registerKey: headers["idempotency-key"],
+            objectKey: body?.objectKey,
+            sha256: body?.sha256,
+          };
+          await route.abort("failed");
+          return;
+        }
+        await route.continue();
+      };
+
+      await page.route("**/api/v1/evidence", regDropHandler);
+      try {
+        const fileInput = courierUploader.locator('input[type="file"]:not([capture])');
+        await fileInput.setInputFiles({
+          name: regDropFileName,
+          mimeType: "image/png",
+          buffer: regDropPng,
+        });
+
+        await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          return snap.records.some(r => r.actorKey === actorAKey && r.fileName === regDropFileName);
+        }, "register-response-loss file fell back into IndexedDB v2");
+      } finally {
+        await page.unroute("**/api/v1/evidence", regDropHandler);
+      }
+
+      assert.ok(initialRegDropMeta?.registerKey, "initial registerKey not captured");
+      const idbAfterRegDrop = await readEvidenceQueueFromIdb(page);
+      const queuedRegDrop = idbAfterRegDrop.records.find(r => r.actorKey === actorAKey && r.fileName === regDropFileName);
+      assert.ok(queuedRegDrop, "queued register-drop record missing");
+      assert.equal(queuedRegDrop.objectKey, initialRegDropMeta.objectKey, "fallback objectKey diverged from initial online request");
+      assert.equal(queuedRegDrop.registerKey, initialRegDropMeta.registerKey, "fallback registerKey diverged from initial online request");
+
+      const retryRegRequests = [];
+      const onRegRetryReq = req => {
+        if (req.method() === "POST" && new URL(req.url()).pathname === "/api/v1/evidence") {
+          retryRegRequests.push({ headers: req.headers(), body: req.postDataJSON() });
+        }
+      };
+      page.on("request", onRegRetryReq);
+      try {
+        await dismissToastIfVisible(page);
+        const flushBtn = courierUploader.getByRole("button", { name: /Отправить очередь \(1\)/ });
+        await flushBtn.waitFor({ state: "visible", timeout: 15_000 });
+        await flushBtn.click();
+
+        await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          return snap.records.filter(r => r.actorKey === actorAKey).length === 0;
+        }, "register-drop fallback flushed and drained", 25_000);
+      } finally {
+        page.off("request", onRegRetryReq);
+      }
+
+      assert.ok(retryRegRequests.length >= 1, "expected retry POST /evidence request");
+      assert.equal(retryRegRequests[0].headers["idempotency-key"], initialRegDropMeta.registerKey, "retry registerKey mismatch");
+      assert.equal(retryRegRequests[0].body?.objectKey, initialRegDropMeta.objectKey, "retry objectKey mismatch");
+
+      const assetsAfterRegDrop = await fetchOrderEvidenceAssets(page, actorAOrderId);
+      assert.equal(
+        assetsAfterRegDrop.length,
+        assetsBeforeRegDrop.length + 1,
+        `expected exactly +1 asset after register response-loss retry, got ${assetsAfterRegDrop.length - assetsBeforeRegDrop.length}`,
+      );
+      assert.ok(
+        assetsAfterRegDrop.some(a => a.id === initialRegDropMeta.evidenceId && a.sha256 === regDropSha && a.status === "verified"),
+        "expected original committed evidenceId to be verified without duplicate",
+      );
+
+      // Subcase 6b: drop response AFTER POST /api/v1/evidence/:id/upload commits on PostgreSQL.
+      const assetsBeforeUploadDrop = assetsAfterRegDrop;
+      const upDropPng = makeTestPng(`wave11-f02-updrop-${tag}-${Date.now()}`);
+      const upDropSha = createHash("sha256").update(upDropPng).digest("hex");
+      const upDropFileName = `f02-updrop-${tag}.png`;
+      let initialUpDropReg = null;
+      let initialUpDropUpload = null;
+      let upDropFaultInjected = false;
+
+      const onUpDropRegReq = req => {
+        if (req.method() === "POST" && new URL(req.url()).pathname === "/api/v1/evidence" && !initialUpDropReg) {
+          initialUpDropReg = {
+            registerKey: req.headers()["idempotency-key"],
+            objectKey: req.postDataJSON()?.objectKey,
+          };
+        }
+      };
+      const upDropHandler = async route => {
+        const req = route.request();
+        if (!upDropFaultInjected && req.method() === "POST" && /^\/api\/v1\/evidence\/[^/]+\/upload$/.test(new URL(req.url()).pathname)) {
+          upDropFaultInjected = true;
+          const uploadKey = req.headers()["idempotency-key"];
+          const upstream = await route.fetch();
+          assert.equal(upstream.status(), 200, `expected real POST /upload commit 200 before abort, got ${upstream.status()}`);
+          const upstreamJson = await upstream.json();
+          initialUpDropUpload = {
+            evidenceId: upstreamJson.evidenceId,
+            uploadKey,
+          };
+          await route.abort("failed");
+          return;
+        }
+        await route.continue();
+      };
+
+      page.on("request", onUpDropRegReq);
+      await page.route("**/api/v1/evidence/*/upload", upDropHandler);
+      try {
+        const fileInput = courierUploader.locator('input[type="file"]:not([capture])');
+        await fileInput.setInputFiles({
+          name: upDropFileName,
+          mimeType: "image/png",
+          buffer: upDropPng,
+        });
+
+        await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          return snap.records.some(r => r.actorKey === actorAKey && r.fileName === upDropFileName);
+        }, "upload-response-loss file fell back into IndexedDB v2");
+      } finally {
+        page.off("request", onUpDropRegReq);
+        await page.unroute("**/api/v1/evidence/*/upload", upDropHandler);
+      }
+
+      assert.ok(initialUpDropReg?.registerKey, "initial upload-drop registerKey not captured");
+      assert.ok(initialUpDropUpload?.uploadKey, "initial upload-drop uploadKey not captured");
+      const idbAfterUpDrop = await readEvidenceQueueFromIdb(page);
+      const queuedUpDrop = idbAfterUpDrop.records.find(r => r.actorKey === actorAKey && r.fileName === upDropFileName);
+      assert.ok(queuedUpDrop, "queued upload-drop record missing");
+      assert.equal(queuedUpDrop.objectKey, initialUpDropReg.objectKey, "upload-drop fallback objectKey diverged");
+      assert.equal(queuedUpDrop.registerKey, initialUpDropReg.registerKey, "upload-drop fallback registerKey diverged");
+      assert.equal(queuedUpDrop.uploadKey, initialUpDropUpload.uploadKey, "upload-drop fallback uploadKey diverged");
+
+      const retryUpRequests = [];
+      const onUpRetryReq = req => {
+        const pathname = new URL(req.url()).pathname;
+        if (req.method() === "POST" && /^\/api\/v1\/evidence(?:\/[^/]+\/upload)?$/.test(pathname)) {
+          retryUpRequests.push({ pathname, headers: req.headers(), body: req.postDataJSON() });
+        }
+      };
+      page.on("request", onUpRetryReq);
+      try {
+        await dismissToastIfVisible(page);
+        const flushBtn = courierUploader.getByRole("button", { name: /Отправить очередь \(1\)/ });
+        await flushBtn.waitFor({ state: "visible", timeout: 15_000 });
+        await flushBtn.click();
+
+        await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          return snap.records.filter(r => r.actorKey === actorAKey).length === 0;
+        }, "upload-drop fallback flushed and drained", 25_000);
+      } finally {
+        page.off("request", onUpRetryReq);
+      }
+
+      const retryReg2 = retryUpRequests.find(r => r.pathname === "/api/v1/evidence");
+      const retryUp2 = retryUpRequests.find(r => /^\/api\/v1\/evidence\/[^/]+\/upload$/.test(r.pathname));
+      assert.ok(retryReg2 && retryUp2, "expected both register and upload retry requests");
+      assert.equal(retryReg2.headers["idempotency-key"], initialUpDropReg.registerKey, "upload-drop retry registerKey mismatch");
+      assert.equal(retryReg2.body?.objectKey, initialUpDropReg.objectKey, "upload-drop retry objectKey mismatch");
+      assert.equal(retryUp2.headers["idempotency-key"], initialUpDropUpload.uploadKey, "upload-drop retry uploadKey mismatch");
+
+      const assetsAfterUpDrop = await fetchOrderEvidenceAssets(page, actorAOrderId);
+      assert.equal(
+        assetsAfterUpDrop.length,
+        assetsBeforeUploadDrop.length + 1,
+        `expected exactly +1 asset after upload response-loss retry, got ${assetsAfterUpDrop.length - assetsBeforeUploadDrop.length}`,
+      );
+      assert.ok(
+        assetsAfterUpDrop.some(a => a.id === initialUpDropUpload.evidenceId && a.sha256 === upDropSha && a.status === "verified"),
+        "expected original verified evidenceId to be replayed without duplicate",
+      );
+
+      return `regDropKey=${initialRegDropMeta.registerKey}, upDropKey=${initialUpDropUpload.uploadKey}, duplicateAssets=0`;
+    });
+
+    // 7. Real IndexedDB v1 -> v2 Upgrade & Variant A Isolation Across Courier A -> Reassigned Courier B (L11R2-F01).
+    await runCheck(tag, "real IDB v1->v2 upgrade blocks reassigned Courier B from claiming/uploading/previewing/exporting Courier A v1 queue (Variant A)", async () => {
+      const assetsBeforeV1 = await fetchOrderEvidenceAssets(page, actorAOrderId);
       const v1IntakeId = `legacy-v1-intake-${tag}-${Date.now()}`;
       const v1ClaimPurposeId = `legacy-v1-claim-purpose-${tag}-${Date.now()}`;
       const v1IntakePng = makeTestPng(`wave11-v1-intake-${tag}-${Date.now()}`);
@@ -949,6 +1149,15 @@ async function runEngineSuite(baseUrl, engine) {
       const v1IntakeFileName = `legacy-v1-intake-${tag}.png`;
       const v1OtherFileName = `legacy-v1-claim-purpose-${tag}.png`;
 
+      // Capture Courier A's active shift so we can restore the order cleanly after this engine check.
+      const courierAShiftRes = await page.evaluate(async () => {
+        const res = await fetch("/api/v1/courier/shifts/current", { credentials: "include" });
+        return res.json().catch(() => null);
+      });
+      const courierAShiftId = courierAShiftRes?.shiftId ?? courierAShiftRes?.id ?? courierAShiftRes?.shift?.id ?? null;
+      assert.ok(courierAShiftId, `Courier A active shiftId missing: ${JSON.stringify(courierAShiftRes)}`);
+
+      // Seed genuine v1 IndexedDB (version 1, NO actorKey, NO objectKey) captured on shared device under Courier A.
       await seedV1EvidenceDatabase(page, {
         browserName: engine.browserName,
         records: [
@@ -971,85 +1180,190 @@ async function runEngineSuite(baseUrl, engine) {
         ],
       });
 
-      // Open a fresh tab in the same BrowserContext (preserves cookies + IndexedDB while avoiding
-      // Linux WebKitGTK WebProcess crashes on repeated in-tab reloads after IDB deletes/uploads)
-      // so `evidence-offline-queue.ts`'s real `onupgradeneeded` (v1 -> v2) runs on boot.
-      let upgradedUploader = await reopenPage();
-      await upgradedUploader.waitFor({ state: "visible", timeout: 30_000 });
+      // Sign out Courier A on the shared device, create Courier B, and reassign the EXACT SAME order to Courier B.
+      await logoutViaUi(page);
 
-      const upgradedSnap = await until(async () => {
-        const snap = await readEvidenceQueueFromIdb(page);
-        const intakeRow = snap.records.find(r => r.id === v1IntakeId);
-        const otherRow = snap.records.find(r => r.id === v1ClaimPurposeId);
-        return snap.version === EVIDENCE_DB_VERSION
-          && snap.hasActorIndex
-          && intakeRow?.actorKey === LEGACY_QUARANTINE_ACTOR_KEY
-          && otherRow?.actorKey === LEGACY_QUARANTINE_ACTOR_KEY
-          ? snap
-          : null;
-      }, "real IDB v1->v2 upgrade quarantined both unattributed v1 records");
-      assert.equal(upgradedSnap.version, EVIDENCE_DB_VERSION);
-
-      // CourierUploader (`purpose="intake_condition"`) must see ONLY the 1 matching intake_condition item.
-      const claimBtn = upgradedUploader.getByRole("button", { name: /Восстановить фото до обновления \(1\)/ });
-      let discardBtn = upgradedUploader.getByRole("button", { name: /Удалить старую очередь/ });
-      await claimBtn.waitFor({ state: "visible", timeout: 20_000 });
-      await discardBtn.waitFor({ state: "visible", timeout: 20_000 });
-      const twoItemBtnCount = await upgradedUploader.getByRole("button", { name: /Восстановить фото до обновления \(2\)/ }).count();
-      assert.equal(twoItemBtnCount, 0, "cross-purpose claim_evidence record must not appear in intake_condition uploader");
-
-      // Quarantined record must NOT appear in active queue rows before user explicitly claims it.
-      const textBeforeClaim = await upgradedUploader.innerText();
-      assert.equal(textBeforeClaim.includes(v1IntakeFileName), false, "quarantined photo must not appear in active queue");
-      assert.equal(textBeforeClaim.includes(v1OtherFileName), false, "other-purpose quarantined photo must not appear");
-
-      // Claim the intake_condition v1 record and verify claim_evidence v1 record stays quarantined.
-      await claimBtn.click();
-      await claimBtn.waitFor({ state: "hidden", timeout: 15_000 });
-
-      await until(async () => {
-        const snap = await readEvidenceQueueFromIdb(page);
-        const intakeRow = snap.records.find(r => r.id === v1IntakeId);
-        const otherRow = snap.records.find(r => r.id === v1ClaimPurposeId);
-        return intakeRow?.actorKey === actorAKey && otherRow?.actorKey === LEGACY_QUARANTINE_ACTOR_KEY;
-      }, "claimed intake_condition v1 record reassigned to actorAKey while claim_evidence remained quarantined");
-
-      const flushBtn = upgradedUploader.getByRole("button", { name: /Отправить очередь \(1\)/ });
-      await flushBtn.waitFor({ state: "visible", timeout: 15_000 });
-      await flushBtn.click();
-
-      await until(async () => {
-        const snap = await readEvidenceQueueFromIdb(page);
-        return snap.records.filter(r => r.actorKey === actorAKey).length === 0
-          && snap.records.some(r => r.id === v1ClaimPurposeId && r.actorKey === LEGACY_QUARANTINE_ACTOR_KEY);
-      }, "claimed v1 record uploaded and drained while other-purpose quarantine stayed untouched", 25_000);
-
-      // Also verify purpose-scoped discard leaves the `claim_evidence` quarantined item untouched.
-      const discardId = `legacy-discard-${tag}-${Date.now()}`;
-      await injectLegacyQuarantineRecord(page, {
-        id: discardId,
-        ownerType: "order",
-        ownerId: actorAOrderId,
-        purpose: "intake_condition",
-        fileName: `legacy-discard-${tag}.png`,
-        pngBytes: pngBuffer,
+      const courierBPhone = `+7999555010${engineIndex + 1}`;
+      const courierBLogin = await apiJson(baseUrl, "/auth/demo-login", {
+        method: "POST",
+        body: {
+          organizationId: orgId,
+          phone: courierBPhone,
+          displayName: `Курьер Б (${tag})`,
+          roles: ["courier"],
+        },
       });
+      assert.equal(courierBLogin.status, 200, `Courier B demo-login failed: ${JSON.stringify(courierBLogin.json)}`);
+      const courierBKey = `${orgId}:${courierBLogin.json.userId}`;
+      assert.notEqual(courierBKey, actorAKey, "Courier B must be a distinct courier user");
 
-      upgradedUploader = await reopenPage();
-      await upgradedUploader.waitFor({ state: "visible", timeout: 30_000 });
-      discardBtn = upgradedUploader.getByRole("button", { name: /Удалить старую очередь/ });
-      await discardBtn.waitFor({ state: "visible", timeout: 20_000 });
-      await discardBtn.click();
-      await discardBtn.waitFor({ state: "hidden", timeout: 15_000 });
+      const shiftBRes = await apiJson(baseUrl, "/courier/shifts", {
+        method: "POST",
+        cookie: courierBLogin.cookie,
+        body: { key: `w11-shift-b-${tag}-${Date.now()}` },
+      });
+      assert.equal(shiftBRes.status, 200, `Courier B open shift failed: ${JSON.stringify(shiftBRes.json)}`);
+      const courierBShiftId = shiftBRes.json?.id ?? shiftBRes.json?.shiftId ?? shiftBRes.json?.shift?.id;
+      assert.ok(courierBShiftId, `Courier B shiftId missing: ${JSON.stringify(shiftBRes.json)}`);
 
-      await until(async () => {
-        const snap = await readEvidenceQueueFromIdb(page);
-        return !snap.records.some(r => r.id === discardId)
-          && snap.records.some(r => r.id === v1ClaimPurposeId && r.actorKey === LEGACY_QUARANTINE_ACTOR_KEY);
-      }, "discarded intake_condition quarantine record while claim_evidence quarantine stayed isolated");
+      const dispLogin = await apiJson(baseUrl, "/auth/demo-login", {
+        method: "POST",
+        body: {
+          organizationId: orgId,
+          phone: dispatcherUser.phone,
+          roles: ["dispatcher"],
+        },
+      });
+      assert.equal(dispLogin.status, 200, `Dispatcher demo-login failed: ${JSON.stringify(dispLogin.json)}`);
 
-      assert.deepEqual(pageErrors, [], `uncaught page errors: ${pageErrors.join("; ")}`);
-      return "real v1->v2 upgrade quarantined 2 records, purpose-scoped UI isolated & claimed+uploaded 1, discarded 1, pageErrors=0";
+      const reassignRes = await apiJson(baseUrl, "/dispatch/pickups/assign", {
+        method: "POST",
+        cookie: dispLogin.cookie,
+        body: {
+          orderId: actorAOrderId,
+          shiftId: courierBShiftId,
+          overrideShiftWindowMismatch: true,
+          overrideReason: "wave11-variant-a-reassignment-check",
+          key: `w11-reassign-b-${tag}-${Date.now()}`,
+        },
+      });
+      assert.equal(reassignRes.status, 200, `Order reassignment A->B failed: ${JSON.stringify(reassignRes.json)}`);
+
+      try {
+        // Authenticate as Courier B inside the SAME shared BrowserContext (sharing IndexedDB v1!).
+        const browserCourierBLogin = await page.evaluate(
+          async ({ targetOrgId, phone, displayName }) => {
+            const res = await fetch("/api/v1/auth/demo-login", {
+              method: "POST",
+              credentials: "include",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                organizationId: targetOrgId,
+                phone,
+                displayName,
+                roles: ["courier"],
+              }),
+            });
+            return { status: res.status, body: await res.json().catch(() => null) };
+          },
+          { targetOrgId: orgId, phone: courierBPhone, displayName: `Курьер Б (${tag})` },
+        );
+        assert.equal(browserCourierBLogin.status, 200, `Browser Courier B login failed: ${JSON.stringify(browserCourierBLogin.body)}`);
+
+        // Open a fresh tab in the same BrowserContext so `evidence-offline-queue.ts`'s real
+        // `onupgradeneeded` (v1 -> v2) runs as Courier B on the reassigned order.
+        const upgradedUploader = await reopenPage();
+        await upgradedUploader.waitFor({ state: "visible", timeout: 30_000 });
+
+        const meB = await page.evaluate(async () => {
+          const res = await fetch("/api/v1/me", { credentials: "include" });
+          return res.json();
+        });
+        assert.equal(`${meB.organizationId}:${meB.userId}`, courierBKey, "Browser session must be Courier B");
+
+        const upgradedSnap = await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          const intakeRow = snap.records.find(r => r.id === v1IntakeId);
+          const otherRow = snap.records.find(r => r.id === v1ClaimPurposeId);
+          return snap.version === EVIDENCE_DB_VERSION
+            && snap.hasActorIndex
+            && intakeRow?.actorKey === LEGACY_QUARANTINE_ACTOR_KEY
+            && otherRow?.actorKey === LEGACY_QUARANTINE_ACTOR_KEY
+            ? snap
+            : null;
+        }, "real IDB v1->v2 upgrade preserved & quarantined both unattributed v1 records");
+        assert.equal(upgradedSnap.version, EVIDENCE_DB_VERSION);
+
+        // Variant A UI checks: Courier B sees purpose-scoped quarantine notice + ONLY deliberate discard button.
+        const discardBtn = upgradedUploader.getByRole("button", { name: /Удалить старую очередь \(1\)/ });
+        await discardBtn.waitFor({ state: "visible", timeout: 20_000 });
+
+        // ZERO claim, restore, upload, preview, or export controls for quarantined legacy v1 records!
+        assert.equal(
+          await upgradedUploader.getByRole("button", { name: /Восстановить/i }).count(),
+          0,
+          "Variant A violation: claim/restore button must not exist",
+        );
+        assert.equal(
+          await upgradedUploader.getByRole("button", { name: /Экспорт|Скачать|Просмотр/i }).count(),
+          0,
+          "Variant A violation: export/preview button must not exist",
+        );
+        assert.equal(
+          await upgradedUploader.getByRole("button", { name: /Отправить очередь/i }).count(),
+          0,
+          "Variant A violation: quarantined v1 row must not appear as sendable queue",
+        );
+        assert.equal(
+          await upgradedUploader.getByRole("button", { name: /Удалить старую очередь \(2\)/ }).count(),
+          0,
+          "cross-purpose claim_evidence record must remain hidden from intake_condition uploader",
+        );
+
+        const textUnderB = await upgradedUploader.innerText();
+        assert.equal(textUnderB.includes(v1IntakeFileName), false, "quarantined filename must not appear in active queue");
+        assert.equal(textUnderB.includes(v1OtherFileName), false, "other-purpose quarantined filename must not appear");
+
+        // Triggering online event under Courier B must NOT upload or claim the quarantined row.
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        await sleep(350);
+
+        const snapStillQuarantined = await readEvidenceQueueFromIdb(page);
+        assert.equal(
+          snapStillQuarantined.records.find(r => r.id === v1IntakeId)?.actorKey,
+          LEGACY_QUARANTINE_ACTOR_KEY,
+          "quarantined v1 intake row must stay quarantined under Courier B",
+        );
+        assert.equal(
+          snapStillQuarantined.records.find(r => r.id === v1ClaimPurposeId)?.actorKey,
+          LEGACY_QUARANTINE_ACTOR_KEY,
+          "quarantined v1 claim row must stay quarantined under Courier B",
+        );
+
+        const assetsUnderB = await fetchOrderEvidenceAssets(page, actorAOrderId);
+        assert.equal(
+          assetsUnderB.length,
+          assetsBeforeV1.length,
+          `Variant A violation: server evidence_assets grew under Courier B (${assetsBeforeV1.length} -> ${assetsUnderB.length})`,
+        );
+
+        // Deliberate discard deletes ONLY the matching (order, intake_condition) quarantined row;
+        // other-purpose quarantined row remains untouched, and zero server assets are created.
+        await discardBtn.click();
+        await discardBtn.waitFor({ state: "hidden", timeout: 15_000 });
+
+        await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          return !snap.records.some(r => r.id === v1IntakeId)
+            && snap.records.some(r => r.id === v1ClaimPurposeId && r.actorKey === LEGACY_QUARANTINE_ACTOR_KEY);
+        }, "deliberate discard removed only intake_condition quarantine row while keeping claim_evidence quarantined");
+
+        const assetsAfterDiscard = await fetchOrderEvidenceAssets(page, actorAOrderId);
+        assert.equal(
+          assetsAfterDiscard.length,
+          assetsBeforeV1.length,
+          "deliberate discard must not create any server evidence_assets",
+        );
+
+        assert.deepEqual(pageErrors, [], `uncaught page errors: ${pageErrors.join("; ")}`);
+        return `reassignedAtoB=${courierBKey}, v1Quarantined=2, claimUiCount=0, serverAssetsDelta=0, discardedIntakeOnly=true, pageErrors=0`;
+      } finally {
+        // Restore order assignment back to Courier A so subsequent engines start with the same demo pickup order.
+        if (courierAShiftId) {
+          const restoreRes = await apiJson(baseUrl, "/dispatch/pickups/assign", {
+            method: "POST",
+            cookie: dispLogin.cookie,
+            body: {
+              orderId: actorAOrderId,
+              shiftId: courierAShiftId,
+              overrideShiftWindowMismatch: true,
+              overrideReason: "wave11-restore-courier-a-between-engines",
+              key: `w11-restore-a-${tag}-${Date.now()}`,
+            },
+          });
+          assert.equal(restoreRes.status, 200, `Failed to restore order to Courier A: ${JSON.stringify(restoreRes.json)}`);
+        }
+      }
     });
   } finally {
     await context.close().catch(() => undefined);
@@ -1076,7 +1390,7 @@ async function main() {
     for (let i = 0; i < ENGINES.length; i += 1) {
       const engine = ENGINES[i];
       try {
-        await runEngineSuite(stand.baseUrl, engine);
+        await runEngineSuite(stand.baseUrl, engine, i);
         engineRuns[i].status = "PASS";
       } catch (err) {
         engineRuns[i].status = "FAIL";
@@ -1104,6 +1418,7 @@ async function main() {
 
     const receipt = {
       suite: "verify-wave11-crossbrowser",
+      sourceIdentity: collectSourceIdentity(),
       startedAt: startedAt.toISOString(),
       finishedAt: new Date().toISOString(),
       standMode: stand?.mode ?? "NOT_STARTED",

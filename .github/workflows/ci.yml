@@ -60,7 +60,43 @@ jobs:
         env:
           DRILL_DATABASE_URL: postgres://laundry:laundry_test_only@127.0.0.1:5432/laundry_test
           DRILL_REQUIRE_PG_DUMP: "true"
+          RECEIPT_OUT: temp/ci-artifacts/upgrade-0030-to-0031-receipt.json
         run: npm run db:drill:0031
+      - name: Write CI quality provenance summary
+        if: always()
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p temp/ci-artifacts
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const git = args => execFileSync("git", args, { encoding: "utf8" }).trim();
+            const provenance = {
+              generatedAt: new Date().toISOString(),
+              job: "quality",
+              runId: process.env.GITHUB_RUN_ID ?? null,
+              runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
+              githubSha: process.env.GITHUB_SHA ?? null,
+              prHeadSha: process.env.PR_HEAD_SHA || null,
+              prBaseSha: process.env.PR_BASE_SHA || null,
+              githubRef: process.env.GITHUB_REF ?? null,
+              headRef: process.env.GITHUB_HEAD_REF ?? null,
+              checkoutSha: git(["rev-parse", "HEAD"]),
+              checkoutTree: git(["rev-parse", "HEAD^{tree}"]),
+            };
+            fs.writeFileSync("temp/ci-artifacts/ci-quality-provenance.json", JSON.stringify(provenance, null, 2) + "\n");
+          '
+      - name: Upload quality upgrade drill receipt and provenance
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-quality-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          path: |
+            temp/ci-artifacts/ci-quality-provenance.json
+            temp/ci-artifacts/upgrade-0030-to-0031-receipt.json
 
   smoke:
     needs: quality
@@ -131,6 +167,9 @@ jobs:
           RECEIPT_OUT: temp/ci-artifacts/verify-wave11-crossbrowser.json
       - name: Write CI provenance summary
         if: always()
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           mkdir -p temp/ci-artifacts
           node -e '
@@ -139,9 +178,12 @@ jobs:
             const git = args => execFileSync("git", args, { encoding: "utf8" }).trim();
             const provenance = {
               generatedAt: new Date().toISOString(),
+              job: "smoke",
               runId: process.env.GITHUB_RUN_ID ?? null,
               runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
               githubSha: process.env.GITHUB_SHA ?? null,
+              prHeadSha: process.env.PR_HEAD_SHA || null,
+              prBaseSha: process.env.PR_BASE_SHA || null,
               githubRef: process.env.GITHUB_REF ?? null,
               headRef: process.env.GITHUB_HEAD_REF ?? null,
               checkoutSha: git(["rev-parse", "HEAD"]),

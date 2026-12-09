@@ -61,6 +61,24 @@ export function getActiveEvidenceActorKey(): string | undefined {
   return activeActorKey;
 }
 
+/**
+ * Metadata-only summary of a quarantined pre-upgrade (v1) record.
+ *
+ * Variant A policy: unattributed v1 records are never claimed, uploaded, previewed, or exported
+ * by ordinary users on shared devices. Raw bytes/blobs are intentionally omitted from this summary.
+ */
+export type LegacyQuarantinedEvidenceSummary = {
+  id: string;
+  actorKey: typeof LEGACY_QUARANTINE_ACTOR_KEY;
+  ownerType: string;
+  ownerId: string;
+  purpose: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: string;
+};
+
 export type QueuedEvidence = {
   /** Client-side id; the key of the record. */
   id: string;
@@ -165,7 +183,7 @@ function hydrateQueuedEvidence(row: StoredQueuedEvidence): QueuedEvidence {
 }
 
 export async function enqueueEvidence(
-  entry: Omit<QueuedEvidence, "id" | "createdAt" | "attempts">,
+  entry: Omit<QueuedEvidence, "id" | "createdAt" | "attempts"> & { id?: string },
   actorKey?: string,
 ): Promise<QueuedEvidence> {
   const resolvedActorKey = (actorKey ?? entry.actorKey ?? activeActorKey)?.trim() || undefined;
@@ -173,7 +191,7 @@ export async function enqueueEvidence(
     throw new Error("Cannot enqueue offline evidence without an active actorKey");
   }
   const bytes = entry.bytes ?? await entry.blob.arrayBuffer();
-  const id = newId();
+  const id = entry.id?.trim() || newId();
   const createdAt = new Date().toISOString();
   const storedRecord: StoredQueuedEvidence = {
     ...entry,
@@ -292,12 +310,16 @@ export async function markEvidenceAttempt(id: string, error: string | null): Pro
   }
 }
 
-/** Lists quarantined pre-upgrade (v1) records, optionally filtered by owner and purpose. */
+/**
+ * Lists metadata-only summaries of quarantined pre-upgrade (v1) records, optionally filtered by
+ * owner and purpose. Bytes/blobs are intentionally omitted: ordinary users cannot claim, upload,
+ * preview, or export unattributed legacy records.
+ */
 export async function listLegacyQuarantinedEvidence(
   ownerType?: string,
   ownerId?: string,
   purpose?: string,
-): Promise<QueuedEvidence[]> {
+): Promise<LegacyQuarantinedEvidenceSummary[]> {
   if (!evidenceQueueAvailable()) return [];
   const db = await openDb();
   let rows: StoredQueuedEvidence[] = [];
@@ -317,54 +339,22 @@ export async function listLegacyQuarantinedEvidence(
     db.close();
   }
   return rows
+    .filter(row => row.actorKey === LEGACY_QUARANTINE_ACTOR_KEY)
     .filter(row => (ownerType ? row.ownerType === ownerType : true))
     .filter(row => (ownerId ? row.ownerId === ownerId : true))
     .filter(row => (!purpose || row.purpose === purpose))
-    .map(hydrateQueuedEvidence)
+    .map((row): LegacyQuarantinedEvidenceSummary => ({
+      id: row.id,
+      actorKey: LEGACY_QUARANTINE_ACTOR_KEY,
+      ownerType: row.ownerType,
+      ownerId: row.ownerId,
+      purpose: row.purpose,
+      fileName: row.fileName,
+      mimeType: row.mimeType,
+      sizeBytes: row.sizeBytes,
+      createdAt: row.createdAt,
+    }))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-}
-
-/** Reassigns quarantined pre-upgrade (v1) records for a given owner (and optional purpose) to the current actor. */
-export async function claimLegacyQuarantinedEvidence(
-  ownerType: "order" | "claim" | "custody_event",
-  ownerId: string,
-  targetActorKey: string,
-  purpose?: string,
-): Promise<number> {
-  const resolvedActorKey = targetActorKey.trim();
-  if (!evidenceQueueAvailable() || !resolvedActorKey) return 0;
-  const db = await openDb();
-  let claimed = 0;
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE, "readwrite");
-      const store = tx.objectStore(STORE);
-      const cursorReq = store.index("actorKey").openCursor(IDBKeyRange.only(LEGACY_QUARANTINE_ACTOR_KEY));
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (!cursor) return;
-        const value = cursor.value as QueuedEvidence | undefined;
-        if (
-          value
-          && value.actorKey === LEGACY_QUARANTINE_ACTOR_KEY
-          && value.ownerType === ownerType
-          && value.ownerId === ownerId
-          && (!purpose || value.purpose === purpose)
-        ) {
-          cursor.update({ ...value, actorKey: resolvedActorKey });
-          claimed += 1;
-        }
-        cursor.continue();
-      };
-      cursorReq.onerror = () => reject(cursorReq.error);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
-  } finally {
-    db.close();
-  }
-  return claimed;
 }
 
 /** Atomically deletes only still-quarantined pre-upgrade (v1) records for a given owner (and optional purpose). */

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Camera, FileCheck2, RefreshCw, Trash2, Upload, X } from "lucide-react";
-import { ApiError, api, dt, sha256FileHex } from "../api";
+import { ApiError, api, dt } from "../api";
 import { EVIDENCE_PURPOSE_LABELS, formatError, stateLabel } from "../labels";
 import { Badge, type BadgeTone, Button, Card, CardBody, CardHeader } from "./ui";
 import {
@@ -14,7 +14,6 @@ import {
   subscribeEvidenceUploads,
 } from "./evidence-upload-store";
 import {
-  claimLegacyQuarantinedEvidence,
   discardLegacyQuarantinedEvidence,
   enqueueEvidence,
   evidenceQueueAvailable,
@@ -25,6 +24,7 @@ import {
   registerEvidenceUploadAbort,
   removeQueuedEvidence,
   subscribeActiveEvidenceActorKey,
+  type LegacyQuarantinedEvidenceSummary,
   type QueuedEvidence,
 } from "./evidence-offline-queue";
 import {
@@ -190,24 +190,62 @@ function normalizeEvidenceList(raw: unknown): EvidenceAssetItem[] {
     .filter(item => item.id.length > 0);
 }
 
-function buildObjectKey(ownerType: EvidenceOwnerType, ownerId: string, fileName: string): string {
-  const safeName =
+export type StableEvidenceUploadIdentity = {
+  id: string;
+  objectKey: string;
+  registerKey: string;
+  uploadKey: string;
+};
+
+function sanitizeEvidenceFileName(fileName: string): string {
+  return (
     (fileName || "file")
       .replace(/[^a-zA-Z0-9._-]+/g, "_")
       .replace(/^_+|_+$/g, "")
-      .slice(0, 80) || "file";
+      .slice(0, 80) || "file"
+  );
+}
+
+/**
+ * Allocates a logical upload identity and all three stable keys BEFORE the very first network
+ * attempt so that an online->offline fallback or retry after response loss replays the exact
+ * same server registration and upload idempotently without creating duplicate assets.
+ */
+export function createStableEvidenceUploadIdentity(
+  ownerType: EvidenceOwnerType,
+  ownerId: string,
+  fileName: string,
+): StableEvidenceUploadIdentity {
+  const id =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const safeName = sanitizeEvidenceFileName(fileName);
+  return {
+    id,
+    objectKey: `evidence/${ownerType}/${ownerId}/${id}-${safeName}`.slice(0, 300),
+    registerKey: `ev-reg:${id}`,
+    uploadKey: `ev-up:${id}`,
+  };
+}
+
+function buildObjectKey(ownerType: EvidenceOwnerType, ownerId: string, fileName: string): string {
+  const safeName = sanitizeEvidenceFileName(fileName);
   return `evidence/${ownerType}/${ownerId}/${Date.now()}-${safeName}`.slice(0, 300);
 }
 
 function buildStableQueuedObjectKey(
   row: Pick<QueuedEvidence, "id" | "ownerType" | "ownerId" | "fileName">,
 ): string {
-  const safeName =
-    (row.fileName || "file")
-      .replace(/[^a-zA-Z0-9._-]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 80) || "file";
+  const safeName = sanitizeEvidenceFileName(row.fileName);
   return `evidence/${row.ownerType}/${row.ownerId}/queued-${row.id}-${safeName}`.slice(0, 300);
+}
+
+async function sha256BufferHex(buffer: ArrayBuffer): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(hash))
+    .map(b => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 export function EvidenceUploader({
@@ -413,6 +451,7 @@ export function EvidenceUploader({
     targetActorKey: string | undefined,
     stableKeys?: { objectKey?: string; registerKey?: string; uploadKey?: string },
     purposeOverride?: string,
+    preloadedBytes?: ArrayBuffer,
   ) => {
     const ensureUploadActive = () => {
       if (signal?.aborted || currentActorKey() !== targetActorKey) {
@@ -420,7 +459,8 @@ export function EvidenceUploader({
       }
     };
     ensureUploadActive();
-    const sha256 = await sha256FileHex(file as File);
+    const buffer = preloadedBytes ?? await file.arrayBuffer();
+    const sha256 = await sha256BufferHex(buffer);
     const objectKey = stableKeys?.objectKey ?? buildObjectKey(targetOwnerType, targetOwnerId, fileName);
     ensureUploadActive();
     const actorHeaders = targetActorKey ? { "X-Expected-Actor": targetActorKey } : undefined;
@@ -444,7 +484,6 @@ export function EvidenceUploader({
     if (!evidenceId) {
       throw new Error("Сервер не вернул идентификатор зарегистрированного файла.");
     }
-    const buffer = await file.arrayBuffer();
     const contentBase64 = arrayBufferToBase64(buffer);
     ensureUploadActive();
     await api(`/evidence/${evidenceId}/upload`, {
@@ -467,6 +506,7 @@ export function EvidenceUploader({
     targetOwnerType: EvidenceOwnerType,
     targetOwnerId: string,
     targetActorKey: string | undefined,
+    preassigned?: Array<{ identity?: StableEvidenceUploadIdentity; bytes?: ArrayBuffer }>,
   ): Promise<{ queued: number; failed: Array<{ fileName: string; reason: string }> }> => {
     if (!evidenceQueueAvailable()) {
       return {
@@ -479,7 +519,8 @@ export function EvidenceUploader({
     }
     let queued = 0;
     const failed: Array<{ fileName: string; reason: string }> = [];
-    for (const file of files) {
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
       if (currentActorKey() !== targetActorKey) {
         failed.push({ fileName: file.name, reason: "сессия пользователя изменилась" });
         continue;
@@ -497,7 +538,11 @@ export function EvidenceUploader({
         continue;
       }
       try {
+        const assigned = preassigned?.[i];
+        const identity =
+          assigned?.identity ?? createStableEvidenceUploadIdentity(targetOwnerType, targetOwnerId, file.name);
         await enqueueEvidence({
+          id: identity.id,
           ...(targetActorKey ? { actorKey: targetActorKey } : {}),
           ownerType: targetOwnerType,
           ownerId: targetOwnerId,
@@ -506,7 +551,10 @@ export function EvidenceUploader({
           mimeType: file.type,
           sizeBytes: file.size,
           blob: file,
-          objectKey: buildObjectKey(targetOwnerType, targetOwnerId, file.name),
+          ...(assigned?.bytes ? { bytes: assigned.bytes } : {}),
+          objectKey: identity.objectKey,
+          registerKey: identity.registerKey,
+          uploadKey: identity.uploadKey,
         }, targetActorKey);
         queued += 1;
       } catch (err) {
@@ -520,7 +568,7 @@ export function EvidenceUploader({
    * Reads the on-device queue, so every photo of it can be shown with its own state instead of
    * a single number.
    */
-  const [legacyQuarantinedItems, setLegacyQuarantinedItems] = useState<QueuedEvidence[]>([]);
+  const [legacyQuarantinedItems, setLegacyQuarantinedItems] = useState<LegacyQuarantinedEvidenceSummary[]>([]);
 
   const refreshQueue = useCallback(async () => {
     const targetOwnerKey = currentOwnerKey;
@@ -547,17 +595,6 @@ export function EvidenceUploader({
       setLegacyQuarantinedItems([]);
     }
   }, [ownerType, ownerId, purpose, currentOwnerKey, currentActorKey]);
-
-  const handleClaimLegacyQuarantined = useCallback(async () => {
-    const targetActorKey = currentActorKey();
-    if (!ownerType || !ownerId || !targetActorKey) return;
-    try {
-      await claimLegacyQuarantinedEvidence(ownerType, ownerId, targetActorKey, purpose);
-      await refreshQueue();
-    } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
-    }
-  }, [ownerType, ownerId, purpose, currentActorKey, refreshQueue, notify]);
 
   const handleDiscardLegacyQuarantined = useCallback(async () => {
     if (!ownerType || !ownerId) return;
@@ -900,6 +937,10 @@ export function EvidenceUploader({
             continue;
           }
 
+          // Allocate stable logical upload identity and read bytes ONCE before the initial online
+          // attempt so offline fallback and retries reuse the exact same objectKey/registerKey/uploadKey.
+          const uploadIdentity = createStableEvidenceUploadIdentity(targetOwnerType, targetOwnerId, file.name);
+          const preloadedBytes = await file.arrayBuffer();
           try {
             await uploadEvidenceFile(
               file,
@@ -910,12 +951,26 @@ export function EvidenceUploader({
               targetOwnerId,
               abortController.signal,
               targetActorKey,
+              {
+                objectKey: uploadIdentity.objectKey,
+                registerKey: uploadIdentity.registerKey,
+                uploadKey: uploadIdentity.uploadKey,
+              },
+              purpose,
+              preloadedBytes,
             );
           } catch (err) {
             if (isCancelled() || (err instanceof DOMException && err.name === "AbortError")) return;
-            // A network failure must not throw the photo away: it goes to the local queue.
+            // A network failure must not throw the photo away: it goes to the local queue with the
+            // exact same logical upload identity and idempotency keys as the initial online attempt.
             if (isNetworkFailure(err)) {
-              const { queued, failed } = await queueFiles([file], targetOwnerType, targetOwnerId, targetActorKey);
+              const { queued, failed } = await queueFiles(
+                [file],
+                targetOwnerType,
+                targetOwnerId,
+                targetActorKey,
+                [{ identity: uploadIdentity, bytes: preloadedBytes }],
+              );
               if (queued > 0) {
                 await refreshQueue();
                 if (isSameOwner()) {
@@ -1058,24 +1113,14 @@ export function EvidenceUploader({
               {uploading ? `Загрузка (${uploadingCount})...` : "Загрузить фото / PDF"}
             </Button>
             {legacyQuarantinedItems.length > 0 && (
-              <>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => void handleClaimLegacyQuarantined()}
-                >
-                  Восстановить фото до обновления ({legacyQuarantinedItems.length})
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => void handleDiscardLegacyQuarantined()}
-                >
-                  Удалить старую очередь
-                </Button>
-              </>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => void handleDiscardLegacyQuarantined()}
+              >
+                Удалить старую очередь ({legacyQuarantinedItems.length})
+              </Button>
             )}
             {queuedCount > 0 && (
               <Button
@@ -1113,6 +1158,17 @@ export function EvidenceUploader({
         }
       />
       <CardBody>
+        {legacyQuarantinedItems.length > 0 && (
+          <div className="alert-banner" role="status">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span>
+              В карантине сохранены старые офлайн-фото до обновления без привязки к аккаунту (
+              {legacyQuarantinedItems.length}
+              ). Для защиты данных на общих устройствах обычный пользователь не может восстановить,
+              просмотреть или отправить их — сделайте фото заново или удалите старую очередь.
+            </span>
+          </div>
+        )}
         {loadError && (
           <div className="alert-banner" role="alert">
             <AlertTriangle size={16} aria-hidden="true" />

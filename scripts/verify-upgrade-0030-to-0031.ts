@@ -32,9 +32,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { runMigrations } from "../src/db/migrate.js";
 
-const PORT = 55437;
 const TARGET_0030_TAG = "0030_outbox_order_activity_idx";
 const TARGET_0031_TAG = "0031_ledger_balance_trigger_scoped";
 
@@ -185,11 +185,7 @@ async function isTcpPortBusy(port: number): Promise<boolean> {
   });
 }
 
-async function resolveAvailablePort(preferredPort: number): Promise<number> {
-  if (!(await isTcpPortBusy(preferredPort))) {
-    return preferredPort;
-  }
-  console.warn(`drill-0031: port ${preferredPort} is already in use; selecting a free ephemeral port`);
+export async function pickEphemeralPort(): Promise<number> {
   return new Promise<number>((resolvePromise, rejectPromise) => {
     const probe = createServer();
     probe.once("error", rejectPromise);
@@ -203,6 +199,124 @@ async function resolveAvailablePort(preferredPort: number): Promise<number> {
       probe.close(err => (err ? rejectPromise(err) : resolvePromise(freePort)));
     });
   });
+}
+
+async function resolveAvailablePort(preferredPort?: number): Promise<number> {
+  if (preferredPort !== undefined && !(await isTcpPortBusy(preferredPort))) {
+    return preferredPort;
+  }
+  if (preferredPort !== undefined) {
+    console.warn(`drill-0031: port ${preferredPort} is already in use; selecting a free ephemeral port`);
+  }
+  return pickEphemeralPort();
+}
+
+export type EmbeddedPostgresHandle = {
+  initialise(): Promise<void>;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+};
+
+async function removeDirWithRetry(dir: string, attempts = 5, delayMs = 250): Promise<void> {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      if (existsSync(dir)) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+      return;
+    } catch {
+      if (i === attempts - 1) return;
+      await new Promise(resolveTimer => setTimeout(resolveTimer, delayMs));
+    }
+  }
+}
+
+function isRetryableEmbeddedStartError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}` : String(err);
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("eaddrinuse") ||
+    lower.includes("address already in use") ||
+    lower.includes("port") ||
+    lower.includes("could not bind") ||
+    lower.includes("failed to bind") ||
+    lower.includes("already running") ||
+    lower.includes("pg_ctl")
+  );
+}
+
+/**
+ * Starts an isolated EmbeddedPostgres instance with full cleanup on every failure path and
+ * automatic retry on concurrent port bind conflicts (`L11R2-F04`).
+ */
+export async function startEmbeddedPostgresWithRetry(options: {
+  baseDataDir: string;
+  preferredPort?: number;
+  maxAttempts?: number;
+  pickPort?: (attempt: number, preferredPort?: number) => Promise<number>;
+  createInstance?: (port: number, databaseDir: string) => EmbeddedPostgresHandle;
+  cleanupDelayMs?: number;
+}): Promise<{ server: EmbeddedPostgresHandle; port: number; dataDir: string; attempts: number }> {
+  const maxAttempts = options.maxAttempts ?? 5;
+  const pickPortFn = options.pickPort ?? ((attempt, pref) => resolveAvailablePort(attempt === 0 ? pref : undefined));
+  const createInstanceFn =
+    options.createInstance ??
+    ((port, databaseDir) =>
+      new EmbeddedPostgres({
+        databaseDir,
+        user: "postgres",
+        password: "postgres_drill_only",
+        port,
+        persistent: false,
+        initdbFlags: ["--encoding=UTF8", "--locale=C"],
+        onLog: () => undefined,
+        onError: message => console.error(String(message)),
+      }));
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const port = await pickPortFn(attempt, options.preferredPort);
+    const attemptDir = `${options.baseDataDir}-a${attempt}-${randomBytes(2).toString("hex")}`;
+    let instance: EmbeddedPostgresHandle | undefined;
+    try {
+      if (existsSync(attemptDir)) {
+        rmSync(attemptDir, { recursive: true, force: true });
+      }
+      instance = createInstanceFn(port, attemptDir);
+      await instance.initialise();
+      await instance.start();
+      return { server: instance, port, dataDir: attemptDir, attempts: attempt + 1 };
+    } catch (err) {
+      lastError = err;
+      if (instance) {
+        await instance.stop().catch(() => undefined);
+      }
+      await removeDirWithRetry(attemptDir, 5, options.cleanupDelayMs ?? 250);
+      if (attempt === maxAttempts - 1 || !isRetryableEmbeddedStartError(err)) {
+        throw err;
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Failed to start EmbeddedPostgres"));
+}
+
+function collectSourceIdentity() {
+  const tryGit = (args: string[]) => {
+    try {
+      return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    gitHeadSha: tryGit(["rev-parse", "HEAD"]),
+    gitTreeSha: tryGit(["rev-parse", "HEAD^{tree}"]),
+    githubRunId: process.env.GITHUB_RUN_ID ?? null,
+    githubRunAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
+    githubRef: process.env.GITHUB_REF ?? null,
+    githubSha: process.env.GITHUB_SHA ?? null,
+    githubJob: process.env.GITHUB_JOB ?? null,
+  };
 }
 
 function buildBoundedMigrationsDirs(drizzleDir: string, runId: string) {
@@ -340,8 +454,15 @@ async function captureTriggerSchemaSnapshot(connectionString: string): Promise<T
   }
 }
 
-async function assertUnbalancedJournalRejected(
-  client: Client,
+/**
+ * Verifies that the deferred `ledger_journal_balanced` constraint trigger rejects an unbalanced
+ * journal without EVER committing the probe transaction (`L11R2-F03`).
+ *
+ * Uses `SET CONSTRAINTS ALL IMMEDIATE` inside an always-rolled-back transaction so even if the
+ * trigger is disabled or broken, zero invalid rows can ever be committed into the target database.
+ */
+export async function assertUnbalancedJournalRejected(
+  client: Pick<Client, "query">,
   organizationId: string,
   clearingAccountId: string,
 ): Promise<void> {
@@ -358,15 +479,18 @@ async function assertUnbalancedJournalRejected(
        VALUES ($1, $2, 100, 0)`,
       [testJournal.rows[0].id, clearingAccountId],
     );
-    await client.query("COMMIT");
+    // Force PostgreSQL to evaluate all DEFERRABLE INITIALLY DEFERRED constraint triggers
+    // (including `ledger_journal_balanced`) BEFORE any transaction completion — never COMMIT.
+    await client.query("SET CONSTRAINTS ALL IMMEDIATE");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await client.query("ROLLBACK").catch(() => undefined);
     if (message.includes("UNBALANCED_JOURNAL")) {
       unbalancedRejected = true;
     } else {
       throw err;
     }
+  } finally {
+    await client.query("ROLLBACK").catch(() => undefined);
   }
   assert(unbalancedRejected, "Unbalanced journal insertion was NOT rejected with UNBALANCED_JOURNAL");
 }
@@ -777,8 +901,8 @@ async function queryOrgBalances(client: Client, organizationId: string): Promise
   };
 }
 
-async function verifyJournalLines(
-  client: Client,
+export async function verifyJournalLines(
+  client: Pick<Client, "query">,
   organizationId: string,
   sourceType: "revenue_recognition" | "chargeback",
   sourceId: string,
@@ -787,6 +911,7 @@ async function verifyJournalLines(
   const res = await client.query<{
     journal_id: string;
     organization_id: string;
+    account_organization_id: string | null;
     source_type: string;
     source_id: string;
     account_code: string | null;
@@ -795,6 +920,7 @@ async function verifyJournalLines(
   }>(
     `SELECT lj.id AS journal_id,
             lj.organization_id,
+            la.organization_id AS account_organization_id,
             lj.source_type,
             lj.source_id,
             la.code AS account_code,
@@ -842,6 +968,7 @@ async function verifyJournalLines(
 
   const actualLines = [line0, line1].map(row => ({
     organization_id: row.organization_id,
+    account_organization_id: row.account_organization_id,
     source_type: row.source_type,
     source_id: row.source_id,
     account_code: row.account_code,
@@ -854,6 +981,7 @@ async function verifyJournalLines(
     const expected = expectedLines[i];
     assert(
       actual.organization_id === organizationId &&
+        actual.account_organization_id === organizationId &&
         actual.source_type === sourceType &&
         actual.source_id === sourceId &&
         actual.account_code === expected.account_code &&
@@ -861,6 +989,7 @@ async function verifyJournalLines(
         actual.credit_kopeks === expected.credit_kopeks,
       `Journal line mismatch for ${sourceType}:${sourceId} line ${i}: expected ${JSON.stringify({
         organization_id: organizationId,
+        account_organization_id: organizationId,
         source_type: sourceType,
         source_id: sourceId,
         ...expected,
@@ -891,55 +1020,45 @@ async function main() {
   const pgDumpBin = findPgBinary("pg_dump");
   const pgRestoreBin = findPgBinary("pg_restore");
   const hasPgDumpRestore = Boolean(pgDumpBin && pgRestoreBin);
-  if (requirePgDump && !hasPgDumpRestore) {
-    rmSync(bounded.dir0030, { recursive: true, force: true });
-    rmSync(bounded.dir0031, { recursive: true, force: true });
-    throw new Error("drill-0031: DRILL_REQUIRE_PG_DUMP=true but pg_dump/pg_restore binaries are not available on PATH");
-  }
-  if (explicitRestoreUrl && !hasPgDumpRestore) {
-    rmSync(bounded.dir0030, { recursive: true, force: true });
-    rmSync(bounded.dir0031, { recursive: true, force: true });
-    throw new Error(
-      "drill-0031: RESTORE_DATABASE_URL is set, but pg_dump/pg_restore binaries are unavailable; refusing fallback to local TEMPLATE clone",
-    );
-  }
 
-  let server: EmbeddedPostgres | undefined;
-  let adminUrl: string;
-  let sourceUrl: string;
-  let restoredUrl: string;
+  let server: EmbeddedPostgresHandle | undefined;
+  let activeDataDir: string | undefined;
+  let adminUrl = "";
+  let sourceUrl = "";
+  let restoredUrl = "";
   let activePort: number | null = null;
   let createdSrcDb = false;
   let createdRestoredDb = false;
-
-  if (externalBaseUrl) {
-    adminUrl = replaceDbInUrl(externalBaseUrl, "postgres");
-    sourceUrl = replaceDbInUrl(externalBaseUrl, SRC_DB);
-    restoredUrl = explicitRestoreUrl ?? replaceDbInUrl(externalBaseUrl, RESTORED_DB);
-  } else {
-    activePort = await resolveAvailablePort(Number(process.env.DRILL_PORT) || PORT);
-    if (existsSync(DATA_DIR)) {
-      rmSync(DATA_DIR, { recursive: true, force: true });
-    }
-    server = new EmbeddedPostgres({
-      databaseDir: DATA_DIR,
-      user: "postgres",
-      password: "postgres_drill_only",
-      port: activePort,
-      persistent: false,
-      initdbFlags: ["--encoding=UTF8", "--locale=C"],
-      onLog: () => undefined,
-      onError: message => console.error(String(message)),
-    });
-    await server.initialise();
-    await server.start();
-    adminUrl = `postgres://postgres:postgres_drill_only@127.0.0.1:${activePort}/postgres`;
-    sourceUrl = `postgres://postgres:postgres_drill_only@127.0.0.1:${activePort}/${SRC_DB}`;
-    restoredUrl = explicitRestoreUrl ?? `postgres://postgres:postgres_drill_only@127.0.0.1:${activePort}/${RESTORED_DB}`;
-  }
-
   let failed = false;
+
   try {
+    if (requirePgDump && !hasPgDumpRestore) {
+      throw new Error("drill-0031: DRILL_REQUIRE_PG_DUMP=true but pg_dump/pg_restore binaries are not available on PATH");
+    }
+    if (explicitRestoreUrl && !hasPgDumpRestore) {
+      throw new Error(
+        "drill-0031: RESTORE_DATABASE_URL is set, but pg_dump/pg_restore binaries are unavailable; refusing fallback to local TEMPLATE clone",
+      );
+    }
+
+    if (externalBaseUrl) {
+      adminUrl = replaceDbInUrl(externalBaseUrl, "postgres");
+      sourceUrl = replaceDbInUrl(externalBaseUrl, SRC_DB);
+      restoredUrl = explicitRestoreUrl ?? replaceDbInUrl(externalBaseUrl, RESTORED_DB);
+    } else {
+      const explicitPort = process.env.DRILL_PORT ? Number(process.env.DRILL_PORT) : undefined;
+      const started = await startEmbeddedPostgresWithRetry({
+        baseDataDir: DATA_DIR,
+        preferredPort: Number.isFinite(explicitPort) ? explicitPort : undefined,
+      });
+      server = started.server;
+      activePort = started.port;
+      activeDataDir = started.dataDir;
+      adminUrl = `postgres://postgres:postgres_drill_only@127.0.0.1:${activePort}/postgres`;
+      sourceUrl = `postgres://postgres:postgres_drill_only@127.0.0.1:${activePort}/${SRC_DB}`;
+      restoredUrl = explicitRestoreUrl ?? `postgres://postgres:postgres_drill_only@127.0.0.1:${activePort}/${RESTORED_DB}`;
+    }
+
     // Prepare fresh SRC_DB
     const admin = new Client({ connectionString: adminUrl });
     await admin.connect();
@@ -1057,6 +1176,27 @@ async function main() {
       assert(
         unbalancedJournals.rows.length === 0,
         `Found unbalanced or empty journals: ${JSON.stringify(unbalancedJournals.rows)}`,
+      );
+
+      // Every ledger entry must reference an account belonging to the same organization as its journal (L11R2-F05)
+      const crossTenantEntries = await verifyClient.query<{
+        entry_id: string;
+        journal_id: string;
+        journal_org: string;
+        account_org: string;
+      }>(
+        `SELECT le.id AS entry_id,
+                lj.id AS journal_id,
+                lj.organization_id AS journal_org,
+                la.organization_id AS account_org
+         FROM ledger_entries le
+         JOIN ledger_journals lj ON lj.id = le.journal_id
+         JOIN ledger_accounts la ON la.id = le.account_id
+         WHERE lj.organization_id <> la.organization_id`,
+      );
+      assert(
+        crossTenantEntries.rows.length === 0,
+        `Found cross-tenant ledger entries referencing foreign organization accounts: ${JSON.stringify(crossTenantEntries.rows)}`,
       );
 
       // Org A & Org B exact balances across all 10 accounts
@@ -1200,6 +1340,46 @@ async function main() {
         seededData.orgA.organizationId,
         seededData.orgA.accounts.clearing,
       );
+
+      // Real-PG negative control for L11R2-F03: temporarily disable the balance trigger on the
+      // isolated RESTORED_DB, verify assertUnbalancedJournalRejected FAILS AND leaves rows unchanged.
+      const beforeDisabledCounts = await restoreVerifyClient.query<{ j_cnt: number; e_cnt: number }>(
+        `SELECT (SELECT count(*)::int FROM ledger_journals) AS j_cnt,
+                (SELECT count(*)::int FROM ledger_entries) AS e_cnt`,
+      );
+      let disabledTriggerProbeFailed = false;
+      await restoreVerifyClient.query("ALTER TABLE ledger_entries DISABLE TRIGGER ledger_journal_balanced");
+      try {
+        try {
+          await assertUnbalancedJournalRejected(
+            restoreVerifyClient,
+            seededData.orgA.organizationId,
+            seededData.orgA.accounts.clearing,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("NOT rejected with UNBALANCED_JOURNAL")) {
+            disabledTriggerProbeFailed = true;
+          } else {
+            throw err;
+          }
+        }
+      } finally {
+        await restoreVerifyClient.query("ALTER TABLE ledger_entries ENABLE TRIGGER ledger_journal_balanced");
+      }
+      assert(
+        disabledTriggerProbeFailed,
+        "Expected assertUnbalancedJournalRejected to FAIL when ledger_journal_balanced trigger is disabled",
+      );
+      const afterDisabledCounts = await restoreVerifyClient.query<{ j_cnt: number; e_cnt: number }>(
+        `SELECT (SELECT count(*)::int FROM ledger_journals) AS j_cnt,
+                (SELECT count(*)::int FROM ledger_entries) AS e_cnt`,
+      );
+      assert(
+        afterDisabledCounts.rows[0].j_cnt === beforeDisabledCounts.rows[0].j_cnt &&
+          afterDisabledCounts.rows[0].e_cnt === beforeDisabledCounts.rows[0].e_cnt,
+        `Disabled-trigger probe mutated rows: before=${JSON.stringify(beforeDisabledCounts.rows[0])}, after=${JSON.stringify(afterDisabledCounts.rows[0])}`,
+      );
     } finally {
       await restoreVerifyClient.end();
     }
@@ -1253,6 +1433,7 @@ async function main() {
     const receipt = {
       status: "PASS",
       runId,
+      sourceIdentity: collectSourceIdentity(),
       databaseMode: externalBaseUrl ? "external" : "embedded",
       embeddedPort: activePort,
       restoreMethod: hasPgDumpRestore ? "pg_dump_pg_restore" : "template_clone",
@@ -1274,7 +1455,9 @@ async function main() {
       triggerVerification: {
         scopedPredicatePresent: true,
         unbalancedJournalRejectedWith: "UNBALANCED_JOURNAL",
+        probeNeverCommits: true,
         allJournalsIndividuallyBalanced: true,
+        allJournalEntriesMatchAccountOrganization: true,
       },
       idempotency: {
         reRanMigrations: true,
@@ -1287,6 +1470,8 @@ async function main() {
         pgProcExactPre0031Match: true,
         pgTriggerExactPre0031Match: true,
         restoredUnbalancedJournalRejectedWith: "UNBALANCED_JOURNAL",
+        disabledTriggerNegativeControlFailedCleanly: true,
+        disabledTriggerLeftRowsUnchanged: true,
         exactPre0031SnapshotMatch: true,
       },
     };
@@ -1321,24 +1506,24 @@ async function main() {
     }
     if (server) {
       await server.stop().catch(() => undefined);
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        try {
-          rmSync(DATA_DIR, { recursive: true, force: true });
-          break;
-        } catch {
-          await new Promise(resolveTimer => setTimeout(resolveTimer, 1_000));
-        }
-      }
+    }
+    if (activeDataDir) {
+      await removeDirWithRetry(activeDataDir, 5, 1_000);
     }
     if (failed) process.exitCode = 1;
   }
 }
 
-main()
-  .then(() => {
-    process.exit(0);
-  })
-  .catch(error => {
-    console.error("UPGRADE_0030_TO_0031_DRILL_FAIL:", error);
-    process.exit(1);
-  });
+const isDirectExecution =
+  Boolean(process.argv[1]) && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main()
+    .then(() => {
+      process.exit(0);
+    })
+    .catch(error => {
+      console.error("UPGRADE_0030_TO_0031_DRILL_FAIL:", error);
+      process.exit(1);
+    });
+}
