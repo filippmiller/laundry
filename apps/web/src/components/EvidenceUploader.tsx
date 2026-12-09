@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Camera, FileCheck2, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import { ApiError, api, dt } from "../api";
+import { getActiveSessionIdentity, getSessionGeneration } from "../lib/session-lifecycle";
 import { validateEvidenceRegisterAck, validateEvidenceUploadAck } from "./evidence-ack";
 import { EVIDENCE_PURPOSE_LABELS, formatError, stateLabel } from "../labels";
 import { Badge, type BadgeTone, Button, Card, CardBody, CardHeader } from "./ui";
@@ -275,6 +276,29 @@ export function EvidenceUploader({
     () => actorKeyProp ?? getActiveEvidenceActorKey(),
     [actorKeyProp],
   );
+  const captureSessionContext = useCallback(() => {
+    const identity = getActiveSessionIdentity();
+    return {
+      actorKey: currentActorKey(),
+      actorScope: identity?.actorScope ?? null,
+      sessionId: identity?.sessionId ?? null,
+      generation: getSessionGeneration(),
+    };
+  }, [currentActorKey]);
+  const isSessionContextValid = useCallback(
+    (ctx: {
+      actorKey: string | undefined;
+      actorScope: string | null;
+      sessionId: string | null;
+      generation: number;
+    }) => {
+      if (currentActorKey() !== ctx.actorKey) return false;
+      if (getSessionGeneration() !== ctx.generation) return false;
+      const now = getActiveSessionIdentity();
+      return (now?.actorScope ?? null) === ctx.actorScope && (now?.sessionId ?? null) === ctx.sessionId;
+    },
+    [currentActorKey],
+  );
   const activeOwnerRef = useRef({ ownerType, ownerId, ownerKey: currentOwnerKey });
   const requestGenRef = useRef(0);
   const selectingFilesRef = useRef(false);
@@ -361,7 +385,7 @@ export function EvidenceUploader({
   const loadAssets = useCallback(
     async (options?: { reportErrorToast?: boolean }) => {
       const targetOwnerKey = evidenceOwnerKey(ownerType, ownerId);
-      const targetActorKey = currentActorKey();
+      const sessionCtx = captureSessionContext();
       const gen = ++requestGenRef.current;
       if (!ownerId) {
         setAssetsState({ ownerKey: targetOwnerKey, items: [] });
@@ -372,11 +396,14 @@ export function EvidenceUploader({
       setLoadingState({ ownerKey: targetOwnerKey, active: true });
       setLoadErrorState({ ownerKey: targetOwnerKey, loadError: null });
       try {
-        const res = await api<unknown>(`/evidence/${ownerType}/${ownerId}`);
+        const res = await api<unknown>(`/evidence/${ownerType}/${ownerId}`, {
+          actorScope: sessionCtx.actorScope,
+          sessionId: sessionCtx.sessionId,
+        });
         if (
           requestGenRef.current !== gen
           || activeOwnerRef.current.ownerKey !== targetOwnerKey
-          || currentActorKey() !== targetActorKey
+          || !isSessionContextValid(sessionCtx)
         ) {
           return;
         }
@@ -385,7 +412,7 @@ export function EvidenceUploader({
         if (
           requestGenRef.current !== gen
           || activeOwnerRef.current.ownerKey !== targetOwnerKey
-          || currentActorKey() !== targetActorKey
+          || !isSessionContextValid(sessionCtx)
         ) {
           return;
         }
@@ -398,13 +425,13 @@ export function EvidenceUploader({
         if (
           requestGenRef.current === gen
           && activeOwnerRef.current.ownerKey === targetOwnerKey
-          && currentActorKey() === targetActorKey
+          && isSessionContextValid(sessionCtx)
         ) {
           setLoadingState({ ownerKey: targetOwnerKey, active: false });
         }
       }
     },
-    [ownerType, ownerId, notify, currentActorKey],
+    [ownerType, ownerId, notify, captureSessionContext, isSessionContextValid],
   );
 
   useEffect(() => {
@@ -453,25 +480,34 @@ export function EvidenceUploader({
     targetOwnerType: EvidenceOwnerType,
     targetOwnerId: string,
     signal: AbortSignal | undefined,
-    targetActorKey: string | undefined,
+    targetSessionCtx: {
+      actorKey: string | undefined;
+      actorScope: string | null;
+      sessionId: string | null;
+      generation: number;
+    },
     stableKeys?: { objectKey?: string; registerKey?: string; uploadKey?: string },
     purposeOverride?: string,
     preloadedBytes?: ArrayBuffer,
   ) => {
     const ensureUploadActive = () => {
-      if (signal?.aborted || currentActorKey() !== targetActorKey) {
+      if (signal?.aborted || !isSessionContextValid(targetSessionCtx)) {
         throw new DOMException("Aborted", "AbortError");
       }
     };
     ensureUploadActive();
     const buffer = preloadedBytes ?? await file.arrayBuffer();
+    ensureUploadActive();
     const sha256 = await sha256BufferHex(buffer);
     const objectKey = stableKeys?.objectKey ?? buildObjectKey(targetOwnerType, targetOwnerId, fileName);
     ensureUploadActive();
-    const actorHeaders = targetActorKey ? { "X-Expected-Actor": targetActorKey } : undefined;
+    const expectedActor = targetSessionCtx.actorKey ?? targetSessionCtx.actorScope ?? undefined;
+    const actorHeaders = expectedActor ? { "X-Expected-Actor": expectedActor } : undefined;
     const regRes = await api<{ evidenceId?: string; id?: string; status?: string }>("/evidence", {
       method: "POST",
       signal,
+      actorScope: targetSessionCtx.actorScope,
+      sessionId: targetSessionCtx.sessionId,
       ...(actorHeaders ? { headers: actorHeaders } : {}),
       key: stableKeys?.registerKey,
       body: {
@@ -491,6 +527,8 @@ export function EvidenceUploader({
     const uploadRes = await api<unknown>(`/evidence/${evidenceId}/upload`, {
       method: "POST",
       signal,
+      actorScope: targetSessionCtx.actorScope,
+      sessionId: targetSessionCtx.sessionId,
       ...(actorHeaders ? { headers: actorHeaders } : {}),
       key: stableKeys?.uploadKey,
       body: {
@@ -501,14 +539,19 @@ export function EvidenceUploader({
     });
     validateEvidenceUploadAck(uploadRes, evidenceId, sha256);
     return evidenceId;
-  }, [purpose, currentActorKey]);
+  }, [purpose, isSessionContextValid]);
 
   /** Puts files into the on-device queue; returns queued count and any per-file failures. */
   const queueFiles = async (
     files: File[],
     targetOwnerType: EvidenceOwnerType,
     targetOwnerId: string,
-    targetActorKey: string | undefined,
+    targetSessionCtx: {
+      actorKey: string | undefined;
+      actorScope: string | null;
+      sessionId: string | null;
+      generation: number;
+    },
     preassigned?: Array<{ identity?: StableEvidenceUploadIdentity; bytes?: ArrayBuffer }>,
   ): Promise<{ queued: number; failed: Array<{ fileName: string; reason: string }> }> => {
     if (!evidenceQueueAvailable()) {
@@ -524,7 +567,7 @@ export function EvidenceUploader({
     const failed: Array<{ fileName: string; reason: string }> = [];
     for (let i = 0; i < files.length; i += 1) {
       const file = files[i];
-      if (currentActorKey() !== targetActorKey) {
+      if (!isSessionContextValid(targetSessionCtx)) {
         failed.push({ fileName: file.name, reason: "сессия пользователя изменилась" });
         continue;
       }
@@ -546,7 +589,7 @@ export function EvidenceUploader({
           assigned?.identity ?? createStableEvidenceUploadIdentity(targetOwnerType, targetOwnerId, file.name);
         await enqueueEvidence({
           id: identity.id,
-          ...(targetActorKey ? { actorKey: targetActorKey } : {}),
+          ...(targetSessionCtx.actorKey ? { actorKey: targetSessionCtx.actorKey } : {}),
           ownerType: targetOwnerType,
           ownerId: targetOwnerId,
           purpose,
@@ -558,7 +601,7 @@ export function EvidenceUploader({
           objectKey: identity.objectKey,
           registerKey: identity.registerKey,
           uploadKey: identity.uploadKey,
-        }, targetActorKey);
+        }, targetSessionCtx.actorKey);
         queued += 1;
       } catch (err) {
         failed.push({ fileName: file.name, reason: formatError(err) });
@@ -575,7 +618,8 @@ export function EvidenceUploader({
 
   const refreshQueue = useCallback(async () => {
     const targetOwnerKey = currentOwnerKey;
-    const targetActorKey = currentActorKey();
+    const sessionCtx = captureSessionContext();
+    const targetActorKey = sessionCtx.actorKey;
     if (!evidenceQueueAvailable() || !ownerType || !ownerId) {
       setQueueView(prev => ({ ...prev, ownerKey: targetOwnerKey, items: [] }));
       setLegacyQuarantinedItems([]);
@@ -589,7 +633,7 @@ export function EvidenceUploader({
           : Promise.resolve([]),
       ]);
       // The courier may have opened another order or logged out while the queue was read.
-      if (activeOwnerRef.current.ownerKey !== targetOwnerKey || currentActorKey() !== targetActorKey) return;
+      if (activeOwnerRef.current.ownerKey !== targetOwnerKey || !isSessionContextValid(sessionCtx)) return;
       const staleConfirmedIds = rows
         .filter(row => isQueuedEvidenceConfirmed(targetActorKey, row.id))
         .map(row => row.id);
@@ -602,11 +646,11 @@ export function EvidenceUploader({
       setQueueView(prev => ({ ...prev, ownerKey: targetOwnerKey, items: visibleRows }));
       setLegacyQuarantinedItems(legacyRows);
     } catch {
-      if (activeOwnerRef.current.ownerKey !== targetOwnerKey || currentActorKey() !== targetActorKey) return;
+      if (activeOwnerRef.current.ownerKey !== targetOwnerKey || !isSessionContextValid(sessionCtx)) return;
       setQueueView(prev => ({ ...prev, ownerKey: targetOwnerKey, items: [] }));
       setLegacyQuarantinedItems([]);
     }
-  }, [ownerType, ownerId, purpose, currentOwnerKey, currentActorKey]);
+  }, [ownerType, ownerId, purpose, currentOwnerKey, captureSessionContext, isSessionContextValid]);
 
   const handleDiscardLegacyQuarantined = useCallback(async () => {
     if (!ownerType || !ownerId) return;
@@ -645,11 +689,12 @@ export function EvidenceUploader({
   const flushQueuedEvidence = useCallback(async () => {
     if (!evidenceQueueAvailable() || !ownerType || !ownerId) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    // The owner and actor are captured before the first await: the courier may open another order
+    // The owner and session are captured before the first await: the courier may open another order
     // or log out while an upload runs, so results never leak into a new session.
     const flushOwnerKey = evidenceOwnerKey(ownerType, ownerId);
-    const flushActorKey = currentActorKey();
-    const isSameActor = () => currentActorKey() === flushActorKey;
+    const sessionCtx = captureSessionContext();
+    const flushActorKey = sessionCtx.actorKey;
+    const isSameActor = () => isSessionContextValid(sessionCtx);
     const abortController = new AbortController();
     const unregisterAbort = registerEvidenceUploadAbort(abortController);
     const isStopped = () => abortController.signal.aborted || !isSameActor();
@@ -694,7 +739,7 @@ export function EvidenceUploader({
             row.ownerType as EvidenceOwnerType,
             row.ownerId,
             abortController.signal,
-            flushActorKey,
+            sessionCtx,
             {
               objectKey: row.objectKey ?? buildStableQueuedObjectKey(row),
               registerKey: row.registerKey ?? `ev-reg:${row.id}`,
@@ -757,7 +802,7 @@ export function EvidenceUploader({
       }
       unregisterAbort();
     }
-  }, [ownerType, ownerId, currentActorKey, refreshQueue, loadAssets, notify, uploadEvidenceFile, markQueueSent]);
+  }, [ownerType, ownerId, captureSessionContext, isSessionContextValid, refreshQueue, loadAssets, notify, uploadEvidenceFile, markQueueSent]);
 
   useEffect(() => {
     void refreshQueue();
@@ -814,7 +859,8 @@ export function EvidenceUploader({
     const record = queue.items.find(item => item.id === row.id);
     if (!record) return;
     const targetOwnerKey = currentOwnerKey;
-    const targetActorKey = currentActorKey();
+    const sessionCtx = captureSessionContext();
+    const targetActorKey = sessionCtx.actorKey;
     if (record.actorKey && targetActorKey && record.actorKey !== targetActorKey) return;
     if (isQueuedEvidenceConfirmed(targetActorKey, row.id)) {
       // Server already confirmed this row, only local IndexedDB cleanup failed previously:
@@ -826,7 +872,7 @@ export function EvidenceUploader({
     if (!evidenceRetryIds(queue.items).includes(row.id)) return;
     if (!tryClaimQueuedEvidenceUpload(targetActorKey, row.id)) return;
     inFlightFlushIdsRef.current.add(row.id);
-    const isSameActor = () => currentActorKey() === targetActorKey;
+    const isSameActor = () => isSessionContextValid(sessionCtx);
     const abortController = new AbortController();
     const unregisterAbort = registerEvidenceUploadAbort(abortController);
     const isStopped = () => abortController.signal.aborted || !isSameActor();
@@ -844,7 +890,7 @@ export function EvidenceUploader({
         record.ownerType as EvidenceOwnerType,
         record.ownerId,
         abortController.signal,
-        targetActorKey,
+        sessionCtx,
         {
           objectKey: record.objectKey ?? buildStableQueuedObjectKey(record),
           registerKey: record.registerKey ?? `ev-reg:${record.id}`,
@@ -931,14 +977,14 @@ export function EvidenceUploader({
       const targetOwnerType = ownerType;
       const targetOwnerId = ownerId;
       const targetOwnerKey = evidenceOwnerKey(targetOwnerType, targetOwnerId);
-      const targetActorKey = currentActorKey();
+      const sessionCtx = captureSessionContext();
       const isSameOwner = () =>
-        activeOwnerRef.current.ownerKey === targetOwnerKey && currentActorKey() === targetActorKey;
+        activeOwnerRef.current.ownerKey === targetOwnerKey && isSessionContextValid(sessionCtx);
 
       // No network in the stairwell: the photo is kept on the device and uploaded when the
       // connection returns, instead of being lost with the page.
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        const { queued, failed } = await queueFiles(files, targetOwnerType, targetOwnerId, targetActorKey);
+        const { queued, failed } = await queueFiles(files, targetOwnerType, targetOwnerId, sessionCtx);
         if (failed.length > 0) {
           shouldClearInput = false;
           if (isSameOwner()) {
@@ -966,7 +1012,7 @@ export function EvidenceUploader({
 
       const { generation, abortController } = startEvidenceUploadBatch(targetOwnerKey, files.length);
       const unregisterAbort = registerEvidenceUploadAbort(abortController);
-      const isCancelled = () => abortController.signal.aborted || currentActorKey() !== targetActorKey;
+      const isCancelled = () => abortController.signal.aborted || !isSessionContextValid(sessionCtx);
       let uploadedCount = 0;
 
       try {
@@ -995,6 +1041,7 @@ export function EvidenceUploader({
           // attempt so offline fallback and retries reuse the exact same objectKey/registerKey/uploadKey.
           const uploadIdentity = createStableEvidenceUploadIdentity(targetOwnerType, targetOwnerId, file.name);
           const preloadedBytes = await file.arrayBuffer();
+          if (isCancelled()) return;
           try {
             await uploadEvidenceFile(
               file,
@@ -1004,7 +1051,7 @@ export function EvidenceUploader({
               targetOwnerType,
               targetOwnerId,
               abortController.signal,
-              targetActorKey,
+              sessionCtx,
               {
                 objectKey: uploadIdentity.objectKey,
                 registerKey: uploadIdentity.registerKey,
@@ -1022,7 +1069,7 @@ export function EvidenceUploader({
                 [file],
                 targetOwnerType,
                 targetOwnerId,
-                targetActorKey,
+                sessionCtx,
                 [{ identity: uploadIdentity, bytes: preloadedBytes }],
               );
               if (queued > 0) {
@@ -1088,11 +1135,15 @@ export function EvidenceUploader({
 
   const handleDelete = async (asset: EvidenceAssetItem) => {
     const targetOwnerKey = currentOwnerKey;
-    const isSameOwner = () => activeOwnerRef.current.ownerKey === targetOwnerKey;
+    const sessionCtx = captureSessionContext();
+    const isSameOwner = () =>
+      activeOwnerRef.current.ownerKey === targetOwnerKey && isSessionContextValid(sessionCtx);
     setDeletingState({ ownerKey: targetOwnerKey, id: asset.id });
     try {
       await api(`/evidence/${asset.id}`, {
         method: "DELETE",
+        actorScope: sessionCtx.actorScope,
+        sessionId: sessionCtx.sessionId,
       });
       if (!isSameOwner()) return;
       setAssetsState(prev =>

@@ -1,5 +1,17 @@
 name: laundry
 
+x-app: &app
+  image: ${LAUNDRY_IMAGE:-laundry:local}
+  build:
+    context: ..
+    dockerfile: infra/Dockerfile
+    args:
+      APP_GIT_SHA: ${APP_GIT_SHA:-unknown}
+      APP_GIT_TREE: ${APP_GIT_TREE:-unknown}
+      APP_BUILD_ID: ${APP_BUILD_ID:-unknown}
+      APP_IMAGE_DIGEST: ${APP_IMAGE_DIGEST:-}
+  restart: unless-stopped
+
 services:
   db:
     image: postgres:16-alpine
@@ -17,9 +29,7 @@ services:
       retries: 10
 
   migrate:
-    build:
-      context: ..
-      dockerfile: infra/Dockerfile
+    <<: *app
     restart: "no"
     environment:
       NODE_ENV: production
@@ -30,10 +40,7 @@ services:
     command: npm run db:migrate
 
   api:
-    build:
-      context: ..
-      dockerfile: infra/Dockerfile
-    restart: unless-stopped
+    <<: *app
     environment:
       NODE_ENV: production
       DATABASE_URL: postgres://${POSTGRES_USER:-laundry}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-laundry}
@@ -49,6 +56,11 @@ services:
       # Caddy (infra/Caddyfile) is the only hop in front of the API: without this the rate
       # limiter sees the proxy's address and every client shares one budget.
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      EVIDENCE_STORAGE_DIR: /app/.evidence-storage
+    volumes:
+      # Current worker retention sweep only tombstones DB rows (deletedAt); this shared mount
+      # ensures durable API storage across container recreates and prepares for future physical purge.
+      - evidence_data:/app/.evidence-storage
     depends_on:
       db:
         condition: service_healthy
@@ -65,10 +77,7 @@ services:
     command: npm run start:api
 
   worker:
-    build:
-      context: ..
-      dockerfile: infra/Dockerfile
-    restart: unless-stopped
+    <<: *app
     environment:
       NODE_ENV: production
       DATABASE_URL: postgres://${POSTGRES_USER:-laundry}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-laundry}
@@ -77,6 +86,11 @@ services:
       # successful cycle; the healthcheck below refuses a container whose last successful
       # cycle is older than three intervals. Both sides read the same path.
       WORKER_HEARTBEAT_FILE: /app/.worker-heartbeat
+      EVIDENCE_STORAGE_DIR: /app/.evidence-storage
+    volumes:
+      # Current worker retention sweep only tombstones DB rows (deletedAt); this shared mount
+      # ensures durable API storage across container recreates and prepares for future physical purge.
+      - evidence_data:/app/.evidence-storage
     depends_on:
       db:
         condition: service_healthy
@@ -109,5 +123,6 @@ services:
 
 volumes:
   pgdata:
+  evidence_data:
   caddy_data:
   caddy_config:

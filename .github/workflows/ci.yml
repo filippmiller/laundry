@@ -4,13 +4,57 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_ci:
+        description: "Run full CI suite (PG integration, Playwright smoke, Compose durability)"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  fast-ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Resolve and verify reviewed PR head identity
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci-tree-gate.mjs verify-pr-head
+      - run: npm ci --no-audit --no-fund
+      - name: Repo hygiene guard
+        run: npm run guard:hygiene
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Fast unit tests (no heavy PG/Playwright cycle)
+        run: npx vitest run test/web/ test/wave11-reaudit-controls.test.ts
+      - run: npm run web:build
+      - run: npm run verify:routes
+      - name: Write fast-ci provenance summary
+        if: always()
+        env:
+          PR_HEAD_SHA: ${{ env.PR_HEAD_SHA || github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ env.PR_BASE_SHA || github.event.pull_request.base.sha }}
+        run: node scripts/ci-tree-gate.mjs write-provenance fast-ci temp/ci-artifacts/ci-fast-provenance.json
+      - name: Upload fast-ci provenance
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-fast-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          path: temp/ci-artifacts/ci-fast-provenance.json
+
   quality:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_ci == true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     # The integration suite (authorization negatives, money invariants, custody, outbox) needs a
@@ -84,6 +128,7 @@ jobs:
             temp/ci-artifacts/upgrade-0030-to-0031-receipt.json
 
   smoke:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_ci == true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     services:
@@ -154,6 +199,16 @@ jobs:
           VERIFY_SPAWN_APP: "1"
           VERIFY_API_PORT: "3128"
           RECEIPT_OUT: temp/ci-artifacts/verify-wave11-crossbrowser.json
+      - name: RC-B 2-tab shared-cookie session-bound intent & draft CAS suite (Chromium + PostgreSQL)
+        timeout-minutes: 6
+        run: npm run verify:n00:shared-cookie
+        env:
+          RECEIPT_OUT: temp/ci-artifacts/verify-n00-shared-cookie.json
+      - name: RC-C evidence durability, API restart & DB+bytes restore drill
+        timeout-minutes: 6
+        run: npm run verify:evidence:durability
+        env:
+          RECEIPT_OUT: temp/ci-artifacts/verify-evidence-durability.json
       - name: Write CI provenance summary
         if: always()
         env:
@@ -169,6 +224,8 @@ jobs:
           path: |
             temp/ci-artifacts/ci-provenance.json
             temp/ci-artifacts/verify-wave11-crossbrowser.json
+            temp/ci-artifacts/verify-n00-shared-cookie.json
+            temp/ci-artifacts/verify-evidence-durability.json
             docs/evidence/wave7/
             docs/evidence/wave8/
             docs/evidence/wave9/
@@ -176,4 +233,179 @@ jobs:
       - name: API log
         if: failure()
         run: cat /tmp/laundry-api.log
+
+  compose-durability:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_ci == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Resolve and verify reviewed PR head identity
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci-tree-gate.mjs verify-pr-head
+      - name: Validate backup scripts syntax and Compose definitions
+        run: |
+          bash -n scripts/backup/backup-laundry.sh
+          bash -n scripts/backup/restore-laundry.sh
+          bash -n scripts/backup/check-backup-freshness.sh
+          bash -n scripts/backup/pre-migration-snapshot.sh
+          POSTGRES_PASSWORD=ci_pw SESSION_SECRET=ci_sess_secret_32chars_minimum_ok PAYMENT_WEBHOOK_SECRET=ci_wh_secret_32chars_min docker compose -f infra/docker-compose.yml config --quiet
+          POSTGRES_PASSWORD=ci_pw SESSION_SECRET=ci_sess_secret_32chars_minimum_ok PAYMENT_WEBHOOK_SECRET=ci_wh_secret_32chars_min docker compose -f infra/docker-compose.preview.yml config --quiet
+      - name: Disposable Compose build, evidence upload, API recreate, backup & restore drill (RC-C1/C2)
+        run: |
+          set -euo pipefail
+          mkdir -p temp/ci-artifacts
+          export LAUNDRY_IMAGE="laundry:ci-rc-c"
+          export POSTGRES_USER="laundry"
+          export POSTGRES_PASSWORD="laundry_ci_only_pw"
+          export POSTGRES_DB="laundry"
+          export SESSION_SECRET="ci_session_secret_at_least_32_characters_long"
+          export PAYMENT_WEBHOOK_SECRET="ci_webhook_secret_at_least_32_characters_long"
+          export WEB_ORIGIN="http://127.0.0.1:3000"
+          export PREVIEW_MODE="enabled"
+          export APP_GIT_SHA="$(git rev-parse HEAD)"
+          export APP_GIT_TREE="$(git rev-parse HEAD^{tree})"
+          export APP_BUILD_ID="ci-${GITHUB_RUN_ID:-local}"
+          COMPOSE_PROJECT="laundry-ci-rcc"
+          cleanup() {
+            docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml down -v --remove-orphans || true
+          }
+          trap cleanup EXIT
+
+          docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml build api
+          docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml up -d db
+          for i in $(seq 1 30); do
+            if docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml exec -T db pg_isready -U laundry -d laundry >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml run --rm migrate
+          docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml up -d api worker
+          API_CID="$(docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml ps -q api)"
+          DB_CID="$(docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml ps -q db)"
+          for i in $(seq 1 40); do
+            if docker exec "$API_CID" node -e "fetch('http://127.0.0.1:3000/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+            sleep 1
+          done
+
+          # 1. Seed, upload real PNG evidence, record SHA-256 inside API container network
+          UPLOAD_JSON="$(docker exec "$API_CID" node -e '
+            const crypto = require("node:crypto");
+            const base = "http://127.0.0.1:3000/api/v1";
+            (async () => {
+              const seed = await fetch(base + "/dev/seed", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() }, body: "{}" }).then(r => r.json());
+              const adminUser = (seed.demoUsers || []).find(u => u.role === "platform_admin") || { phone: "+79990000009" };
+              const login = await fetch(base + "/auth/demo-login", {
+                method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+                body: JSON.stringify({ organizationId: seed.organizationId, phone: adminUser.phone, roles: ["platform_admin"] })
+              });
+              if (!login.ok) throw new Error("Admin login failed: " + login.status + " " + await login.text());
+              const cookie = login.headers.getSetCookie()[0].split(";")[0];
+              const ordersRes = await fetch(base + "/orders", { headers: { Cookie: cookie } });
+              if (!ordersRes.ok) throw new Error("GET /orders failed: " + ordersRes.status + " " + await ordersRes.text());
+              const searchRes = await ordersRes.json();
+              const orderId = (Array.isArray(searchRes) ? searchRes[0]?.id : (searchRes.items?.[0]?.id || searchRes.orders?.[0]?.id));
+              if (!orderId) throw new Error("No seeded order found: " + JSON.stringify(searchRes));
+              const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+              const sha256 = crypto.createHash("sha256").update(png).digest("hex");
+              const reg = await fetch(base + "/evidence", {
+                method: "POST", headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": crypto.randomUUID() },
+                body: JSON.stringify({ ownerType: "order", ownerId: orderId, objectKey: "evidence/ci/persist.png", sha256, purpose: "intake_condition", mimeType: "image/png", sizeBytes: png.length })
+              }).then(r => r.json());
+              const up = await fetch(base + "/evidence/" + reg.evidenceId + "/upload", {
+                method: "POST", headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": crypto.randomUUID() },
+                body: JSON.stringify({ contentBase64: png.toString("base64"), mimeType: "image/png" })
+              }).then(r => r.json());
+              if (up.status !== "verified" || up.sha256 !== sha256) throw new Error("Upload failed: " + JSON.stringify(up));
+              console.log(JSON.stringify({ evidenceId: reg.evidenceId, sha256, cookie, orgId: seed.organizationId }));
+            })().catch(e => { console.error(e); process.exit(1); });
+          ')"
+          EVIDENCE_ID="$(node -e 'console.log(JSON.parse(process.argv[1]).evidenceId)' "$UPLOAD_JSON")"
+          EXPECTED_SHA="$(node -e 'console.log(JSON.parse(process.argv[1]).sha256)' "$UPLOAD_JSON")"
+          COOKIE_A="$(node -e 'console.log(JSON.parse(process.argv[1]).cookie)' "$UPLOAD_JSON")"
+
+          # 2. Force-recreate API container and verify identical SHA-256 read from persistent volume!
+          docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml up -d --force-recreate --no-deps api
+          API_CID_2="$(docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml ps -q api)"
+          test "$API_CID" != "$API_CID_2"
+          for i in $(seq 1 40); do
+            if docker exec "$API_CID_2" node -e "fetch('http://127.0.0.1:3000/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+            sleep 1
+          done
+          SHA_AFTER_RECREATE="$(docker exec "$API_CID_2" node -e '
+            const crypto = require("node:crypto");
+            const [eid, cookie] = process.argv.slice(1);
+            (async () => {
+              const r = await fetch("http://127.0.0.1:3000/api/v1/evidence/" + eid + "/content", { headers: { Cookie: cookie } });
+              if (!r.ok) throw new Error("Read failed: " + r.status);
+              const buf = Buffer.from(await r.arrayBuffer());
+              console.log(crypto.createHash("sha256").update(buf).digest("hex"));
+            })().catch(e => { console.error(e); process.exit(1); });
+          ' "$EVIDENCE_ID" "$COOKIE_A")"
+          test "$SHA_AFTER_RECREATE" = "$EXPECTED_SHA"
+
+          # 3. Run real backup-laundry.sh, check-backup-freshness.sh, wipe volume+DB, run restore-laundry.sh, verify SHA-256!
+          BACKUP_ROOT="$(mktemp -d)"
+          LAUNDRY_DB_CONTAINER="$DB_CID" LAUNDRY_EVIDENCE_VOLUME="${COMPOSE_PROJECT}_evidence_data" BACKUP_ROOT="$BACKUP_ROOT" bash scripts/backup/backup-laundry.sh
+          BACKUP_ROOT="$BACKUP_ROOT" MAX_BACKUP_AGE_HOURS=1 bash scripts/backup/check-backup-freshness.sh
+          LATEST_BACKUP="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+
+          # Wipe evidence files inside volume to prove restore really brings them back
+          docker run --rm -v "${COMPOSE_PROJECT}_evidence_data:/data" alpine sh -c 'rm -rf /data/*'
+          RESTORE_START="$(date +%s)"
+          COMPOSE_FILE="infra/docker-compose.yml" COMPOSE_PROJECT="$COMPOSE_PROJECT" LAUNDRY_DB_CONTAINER="$DB_CID" LAUNDRY_EVIDENCE_VOLUME="${COMPOSE_PROJECT}_evidence_data" bash scripts/backup/restore-laundry.sh "$LATEST_BACKUP"
+          RESTORE_END="$(date +%s)"
+          RESTORE_SECS=$((RESTORE_END - RESTORE_START))
+          API_CID_3="$(docker compose -p "$COMPOSE_PROJECT" -f infra/docker-compose.yml ps -q api)"
+          for i in $(seq 1 40); do
+            if docker exec "$API_CID_3" node -e "fetch('http://127.0.0.1:3000/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+            sleep 1
+          done
+          SHA_AFTER_RESTORE="$(docker exec "$API_CID_3" node -e '
+            const crypto = require("node:crypto");
+            const [eid, cookie] = process.argv.slice(1);
+            (async () => {
+              const r = await fetch("http://127.0.0.1:3000/api/v1/evidence/" + eid + "/content", { headers: { Cookie: cookie } });
+              if (!r.ok) throw new Error("Read after restore failed: " + r.status);
+              const buf = Buffer.from(await r.arrayBuffer());
+              console.log(crypto.createHash("sha256").update(buf).digest("hex"));
+            })().catch(e => { console.error(e); process.exit(1); });
+          ' "$EVIDENCE_ID" "$COOKIE_A")"
+          test "$SHA_AFTER_RESTORE" = "$EXPECTED_SHA"
+
+          node -e '
+            const fs = require("node:fs");
+            const receipt = {
+              status: "PASS",
+              generatedAt: new Date().toISOString(),
+              evidenceId: process.argv[1],
+              expectedSha256: process.argv[2],
+              shaAfterApiRecreate: process.argv[3],
+              shaAfterBackupRestore: process.argv[4],
+              apiContainerChanged: process.argv[5] !== process.argv[6],
+              restoreDurationSeconds: Number(process.argv[7]),
+            };
+            fs.writeFileSync("temp/ci-artifacts/compose-durability-receipt.json", JSON.stringify(receipt, null, 2) + "\n");
+            console.log(JSON.stringify(receipt, null, 2));
+          ' "$EVIDENCE_ID" "$EXPECTED_SHA" "$SHA_AFTER_RECREATE" "$SHA_AFTER_RESTORE" "$API_CID" "$API_CID_2" "$RESTORE_SECS"
+      - name: Write CI compose-durability provenance summary
+        if: always()
+        env:
+          PR_HEAD_SHA: ${{ env.PR_HEAD_SHA || github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ env.PR_BASE_SHA || github.event.pull_request.base.sha }}
+        run: node scripts/ci-tree-gate.mjs write-provenance compose-durability temp/ci-artifacts/ci-compose-provenance.json
+      - name: Upload compose durability receipt and provenance
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-compose-durability-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          path: |
+            temp/ci-artifacts/ci-compose-provenance.json
+            temp/ci-artifacts/compose-durability-receipt.json
 

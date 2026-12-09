@@ -1,5 +1,5 @@
 export type Notice = { kind: "ok" | "error"; text: string } | null;
-export type Me = { userId: string; organizationId: string; roles: string[] };
+export type Me = { userId: string; organizationId: string; roles: string[]; sessionId?: string };
 
 /**
  * Demo configuration returned by `POST /dev/seed`. It is the single source of truth for the

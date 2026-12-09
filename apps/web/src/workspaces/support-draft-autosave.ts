@@ -14,7 +14,12 @@
  * - Nothing is written while the stored draft of a thread is still loading — not even a DELETE.
  * - A draft counts as saved only after the server acknowledged the write. A failed write leaves
  *   the text unsaved, reports the error and can be retried.
- * - A DELETE is only sent when the operator cleared a text the client knows the server holds.
+ * - Writes use optimistic CAS (`expectedVersion`) so a stale tab never silently overwrites or
+ *   deletes a newer cross-tab draft (409 `DRAFT_VERSION_CONFLICT` pauses retries and surfaces the
+ *   conflict for explicit operator resolution).
+ * - Automated post-send cleanup (`markSent`) NEVER issues an unconditional DELETE or `forceDiscard`:
+ *   it deletes only a pinned `capturedServerVersion`, this tab's own acknowledged `ownPutVersion`
+ *   for `ownPutRevision <= sentRevision`, or an ambiguous-PUT draft verified via one reconciling GET.
  * - A locally typed answer always wins over the stored one, so a late draft response never
  *   overwrites the work of the operator.
  * - Only one write per thread runs at a time, and every write is followed by a reconciliation:
@@ -26,6 +31,12 @@
  */
 
 export type SupportDraftStatus = "loading" | "clean" | "dirty" | "saving" | "saved" | "error";
+
+export type SupportDraftConflict = {
+  body: string;
+  draftVersion: string;
+  updatedAt: string;
+};
 
 export type SupportDraftSnapshot = {
   /** The thread the snapshot describes. `null` while no thread is open. */
@@ -41,6 +52,10 @@ export type SupportDraftSnapshot = {
   errorScope: "load" | "save" | null;
   /** The revision of the text in the reply box. Every keystroke raises it by one. */
   revision: number;
+  /** Opaque server draft version token (`<draftId>:<version>`) when known. */
+  serverVersion: string | null;
+  /** Server draft returned on a 409 `DRAFT_VERSION_CONFLICT`, if any. */
+  conflictDraft: SupportDraftConflict | null;
 };
 
 export type SupportDraftApiFn = (
@@ -68,20 +83,28 @@ export type SupportDraftController = {
    * Only that revision may be cleared: a text the operator typed while the message was on its way
    * belongs to them and stays in the box. The server must not keep the sent answer as a draft
    * any more, but that cleanup waits for a running write — a late PUT would bring the sent answer
-   * back.
+   * back — and never clobbers a newer cross-tab draft.
    */
-  markSent: (threadId: string, sentRevision: number) => void;
+  markSent: (threadId: string, sentRevision: number, capturedServerVersion?: string | null) => void;
   /**
    * Drops the draft of a thread that does not need it any more — the thread was closed.
    *
-   * The content of the box goes away regardless of the revisions: there is nobody left who would
-   * answer it.
+   * Deliberate user discard: uses conditional `expectedVersion` when known, or `forceDiscard=true`
+   * when version is unknown.
    */
   discardDraft: (threadId: string) => void;
+  /** Returns the currently known server version token for a thread, or `null`. */
+  getServerVersion: (threadId: string) => string | null;
+  /** Adopts `conflictDraft.draftVersion` as `serverVersion` and retries PUT with local text. */
+  resolveConflictOverwrite: (threadId: string) => Promise<void>;
+  /** Replaces local body with `conflictDraft.body` and sets `serverVersion = conflictDraft.draftVersion`. */
+  resolveConflictAdoptServer: (threadId: string) => void;
   /** Re-attaches UI callbacks after a workspace remount without spawning a second writer. */
   reattach: (onError?: (message: string) => void) => void;
   /** Detaches UI listeners and flushes pending debounced writes without aborting in-flight saves or sent-cleanups. */
   dispose: () => void;
+  /** Permanently invalidates this controller (logout / session change): cancels timers and blocks all new writes/flushes. */
+  abortAll: () => void;
 };
 
 type ThreadRecord = {
@@ -118,12 +141,32 @@ type ThreadRecord = {
   dropDraftEpoch: number;
   /** The cleanup epoch whose DELETE attempt failed; typing cannot replay it, only explicit retry(). */
   failedCleanupEpoch: number;
-  /** True when a PUT rejected with an ambiguous server outcome; cleared only by a confirmed write. */
+  /** True when a PUT rejected with an ambiguous server outcome; cleared only by a confirmed write or reconciling GET. */
   ambiguousPut: boolean;
+  /** Trimmed body attempted by the ambiguous PUT so post-send reconciliation can verify server ownership. */
+  ambiguousPutBody: string | null;
   /** The write that failed last, so it is not repeated in a loop. */
   failedAction: "put" | "delete" | null;
   /** A failed manual clear is not permission to delete a newer draft returned by a later load. */
   failedManualDelete: boolean;
+  /** Server-issued `<draftId>:<version>` token for the current server draft, when known. */
+  serverVersion: string | null;
+  /** Server-issued `<draftId>:<version>` token acknowledged by THIS tab's own PUT (never from a late GET). */
+  ownPutVersion: string | null;
+  /** Local revision corresponding to `ownPutVersion`. */
+  ownPutRevision: number;
+  /** Local revision captured at the start of an in-flight PUT, or `null` when idle. */
+  inFlightPutRevision: number | null;
+  /** Server draft surfaced on a 409 `DRAFT_VERSION_CONFLICT`. */
+  conflictDraft: SupportDraftConflict | null;
+  /** Pinned server version token targeted by the active markSent/discardDraft cleanup. */
+  cleanupExpectedVersion: string | null;
+  /** Local revision passed to `markSent`, used to decide whether an in-flight PUT supersedes or feeds cleanup. */
+  cleanupSentRevision: number | null;
+  /** Distinguishes automated post-send cleanup from deliberate user discard. */
+  cleanupMode: "sent" | "discard" | null;
+  /** Cleanup epoch for which a single reconciling GET after ambiguous PUT has already been started. */
+  ambiguousReconciledEpoch: number;
 };
 
 const DEFAULT_DEBOUNCE_MS = 800;
@@ -137,6 +180,36 @@ const defaultTimer: SupportDraftTimer = {
 
 function defaultFormatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function isDraftVersionConflictError(
+  err: unknown,
+): err is { status: number; code?: unknown; serverMessage?: unknown; details?: unknown } {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { status?: unknown; code?: unknown; serverMessage?: unknown };
+  return (
+    e.status === 409 &&
+    (e.code === "DRAFT_VERSION_CONFLICT" || e.serverMessage === "DRAFT_VERSION_CONFLICT")
+  );
+}
+
+function extractConflictDraft(details: unknown): SupportDraftConflict | null {
+  if (!details || typeof details !== "object") return null;
+  const raw = (details as { currentDraft?: unknown }).currentDraft;
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as { body?: unknown; draftVersion?: unknown; updatedAt?: unknown };
+  if (typeof obj.body !== "string" || typeof obj.draftVersion !== "string") return null;
+  return {
+    body: obj.body,
+    draftVersion: obj.draftVersion,
+    updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : "",
+  };
+}
+
+function conflictDraftEqual(a: SupportDraftConflict | null, b: SupportDraftConflict | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.body === b.body && a.draftVersion === b.draftVersion && a.updatedAt === b.updatedAt;
 }
 
 export function createSupportDraftController(opts: {
@@ -154,9 +227,10 @@ export function createSupportDraftController(opts: {
   const listeners = new Set<(snapshot: SupportDraftSnapshot) => void>();
   let activeThreadId: string | null = null;
   let detached = false;
+  let invalidated = false;
   let onErrorHandler = opts.onError;
   const reportError = (message: string) => {
-    if (!detached) onErrorHandler?.(message);
+    if (!detached && !invalidated) onErrorHandler?.(message);
   };
   let snapshot: SupportDraftSnapshot = {
     threadId: null,
@@ -166,9 +240,12 @@ export function createSupportDraftController(opts: {
     error: null,
     errorScope: null,
     revision: 0,
+    serverVersion: null,
+    conflictDraft: null,
   };
 
   const emit = () => {
+    if (invalidated) return;
     const record = activeThreadId ? records.get(activeThreadId) : undefined;
     const next: SupportDraftSnapshot = record
       ? {
@@ -179,6 +256,8 @@ export function createSupportDraftController(opts: {
           error: record.error,
           errorScope: record.errorScope,
           revision: record.revision,
+          serverVersion: record.serverVersion,
+          conflictDraft: record.conflictDraft,
         }
       : {
           threadId: null,
@@ -188,6 +267,8 @@ export function createSupportDraftController(opts: {
           error: null,
           errorScope: null,
           revision: 0,
+          serverVersion: null,
+          conflictDraft: null,
         };
     if (
       next.threadId === snapshot.threadId &&
@@ -196,7 +277,9 @@ export function createSupportDraftController(opts: {
       next.savedBody === snapshot.savedBody &&
       next.error === snapshot.error &&
       next.errorScope === snapshot.errorScope &&
-      next.revision === snapshot.revision
+      next.revision === snapshot.revision &&
+      next.serverVersion === snapshot.serverVersion &&
+      conflictDraftEqual(next.conflictDraft, snapshot.conflictDraft)
     ) {
       return;
     }
@@ -228,8 +311,18 @@ export function createSupportDraftController(opts: {
       dropDraftEpoch: 0,
       failedCleanupEpoch: 0,
       ambiguousPut: false,
+      ambiguousPutBody: null,
       failedAction: null,
       failedManualDelete: false,
+      serverVersion: null,
+      ownPutVersion: null,
+      ownPutRevision: 0,
+      inFlightPutRevision: null,
+      conflictDraft: null,
+      cleanupExpectedVersion: null,
+      cleanupSentRevision: null,
+      cleanupMode: null,
+      ambiguousReconciledEpoch: 0,
     };
     records.set(threadId, record);
     return record;
@@ -239,6 +332,14 @@ export function createSupportDraftController(opts: {
     if (record.timer === null) return;
     timer.clearTimeout(record.timer);
     record.timer = null;
+  };
+
+  const clearCleanupIntent = (record: ThreadRecord) => {
+    record.dropDraftEpoch = 0;
+    record.failedCleanupEpoch = 0;
+    record.cleanupExpectedVersion = null;
+    record.cleanupSentRevision = null;
+    record.cleanupMode = null;
   };
 
   /**
@@ -267,25 +368,14 @@ export function createSupportDraftController(opts: {
 
   /**
    * What the server would have to receive for the current text: a new draft, the removal of the
-   * stored one, or nothing at all because the server already holds this text.
-   *
-   * `explicitRetry` is true only when called directly from `retry()`: it allows retrying a
-   * previously failed explicit cleanup DELETE whose epoch was recorded in `failedCleanupEpoch`,
-   * whereas ordinary typing/clearing can never replay a failed DELETE on unknown server state.
+   * stored one, a single reconciling GET after an ambiguous PUT, or nothing at all.
    */
   const pendingAction = (
     record: ThreadRecord,
     optsAction: { explicitRetry?: boolean } = {},
-  ): "put" | "delete" | null => {
+  ): "put" | "delete" | "reconcile_ambiguous_put" | null => {
     const trimmed = record.body.trim();
     if (trimmed) {
-      // Non-empty text replaces whatever draft the server may hold.
-      // - While a cleanup intent is active (`dropDraftEpoch !== 0`), still issue PUT so the
-      //   server confirmation explicitly retires the cleanup generation.
-      // - When server state is uncertain (failed read, PUT, or manual DELETE) for UNSAVED locally
-      //   edited text (`revision !== ackedRevision`), still issue PUT even if `trimmed === savedBody`
-      //   (e.g. saved A -> failed PUT B that actually committed -> edited back to A -> failed reopen GET).
-      //   Already-acknowledged text (`revision === ackedRevision`) must NOT re-PUT on a later failed reopen.
       const hasUnsavedEdit = record.edited && record.revision !== record.ackedRevision;
       const uncertainEdited = hasUnsavedEdit && (
         !record.serverKnown || record.ambiguousPut || record.failedManualDelete
@@ -299,18 +389,28 @@ export function createSupportDraftController(opts: {
       if (record.serverKnown && record.savedBody === "" && !record.ambiguousPut) {
         return null;
       }
+      if (record.cleanupMode === "sent") {
+        if (record.cleanupExpectedVersion !== null) {
+          const alreadyFailedThisCleanup = record.dropDraftEpoch === record.failedCleanupEpoch;
+          return !alreadyFailedThisCleanup || optsAction.explicitRetry ? "delete" : null;
+        }
+        if (
+          record.ambiguousPut &&
+          record.ambiguousPutBody !== null &&
+          record.ambiguousReconciledEpoch !== record.dropDraftEpoch
+        ) {
+          return "reconcile_ambiguous_put";
+        }
+        // Automated post-send cleanup NEVER issues an unconditional DELETE when version is unknown.
+        return null;
+      }
       const alreadyFailedThisCleanup = record.dropDraftEpoch === record.failedCleanupEpoch;
       if (!alreadyFailedThisCleanup || optsAction.explicitRetry) {
-        // Unattempted explicit cleanup (RET-05) or explicit user retry of the failed cleanup.
-        // A subsequent GET (e.g. load retry reading Tab B's newer draft) must NOT auto-replay a
-        // previously failed cleanup DELETE.
         return "delete";
       }
       return null;
     }
-    // An empty box only asks for a DELETE when the client currently knows the server holds a draft.
-    // After a failed load without active unattempted cleanup intent, nothing is deleted.
-    return record.serverKnown && record.savedBody !== "" ? "delete" : null;
+    return record.edited && record.serverKnown && record.savedBody !== "" ? "delete" : null;
   };
 
   const computeStatus = (record: ThreadRecord): SupportDraftStatus => {
@@ -330,28 +430,38 @@ export function createSupportDraftController(opts: {
     }, debounceMs);
   };
 
-  /**
-   * Compares the confirmed state of the server with the text of the box and writes the difference
-   * away.
-   *
-   * A write resolves into a new confirmed state, but the box may have changed in the meantime:
-   * without this comparison a cleared box would stay "dirty" with no pending save, and a text
-   * typed during the write would never reach the server.
-   */
-  const reconcile = (record: ThreadRecord) => {
-    // The queued write is answered by this comparison: the box itself says what is missing.
-    record.saveQueued = false;
-    // Defense in depth: if the server is confirmed empty with no ambiguous PUT and the box is
-    // empty, any completed cleanup intent is retired immediately so a future failed GET cannot
-    // re-fire it against a newer cross-tab draft (LND-W9-R3-01).
-    if (record.dropDraftEpoch !== 0 && isConfirmedEmptyServer(record) && record.body.trim() === "") {
-      record.dropDraftEpoch = 0;
-      record.failedCleanupEpoch = 0;
+  const retireUnversionedCleanupIfIdle = (record: ThreadRecord) => {
+    if (
+      record.dropDraftEpoch !== 0 &&
+      record.loadSettled &&
+      !record.saving &&
+      record.cleanupMode === "sent" &&
+      record.cleanupExpectedVersion === null &&
+      !(
+        record.ambiguousPut &&
+        record.ambiguousPutBody !== null &&
+        record.ambiguousReconciledEpoch !== record.dropDraftEpoch
+      ) &&
+      record.body.trim() === ""
+    ) {
+      clearCleanupIntent(record);
+      if (record.savedBody !== "") {
+        // An unseen cross-tab draft was observed on GET after post-send cleanup retired: keep local
+        // empty composer clean and prevent accidental manual clear from deleting Tab B's draft.
+        record.savedBody = "";
+        record.serverKnown = false;
+      }
     }
+  };
+
+  const reconcile = (record: ThreadRecord) => {
+    record.saveQueued = false;
+    if (record.dropDraftEpoch !== 0 && isConfirmedEmptyServer(record) && record.body.trim() === "") {
+      clearCleanupIntent(record);
+    }
+    retireUnversionedCleanupIfIdle(record);
     const action = pendingAction(record);
     if (!action) {
-      // The server holds what the box holds: a pending timer would only repeat the same write.
-      // Preserve an active save error instead of reverting to "loading" while an overlapping GET is in flight.
       clearTimer(record);
       acknowledgeUnchangedEdit(record);
       record.status = record.errorScope === "save" && record.error ? "error" : computeStatus(record);
@@ -359,13 +469,10 @@ export function createSupportDraftController(opts: {
       return;
     }
     if (record.error && action === record.failedAction) {
-      // The very write that is needed now already failed: the operator decides whether it is
-      // tried again, an endless loop would only repeat the failure.
       record.status = "error";
       emit();
       return;
     }
-    // The difference is known to be wrong, so it must not wait for the debounce.
     clearTimer(record);
     void performSave(record);
   };
@@ -374,21 +481,17 @@ export function createSupportDraftController(opts: {
     record: ThreadRecord,
     optsSave: { explicitRetry?: boolean } = {},
   ): Promise<void> => {
+    if (invalidated) return;
     if (record.saving) {
-      // Only one write per thread may run at a time: a second one waits for the first.
       record.saveQueued = true;
       return;
     }
     if (!record.loadSettled) {
-      // The stored draft of the thread is still on its way: nothing is written before it is
-      // known, so a DELETE can never destroy a draft the operator never saw.
       return;
     }
     const action = pendingAction(record, optsSave);
     if (!action) {
-      // Nothing to send: the server already holds this text, or there is nothing to store.
-      // Clear any stale save error so an explicit retry() after a server-committed write
-      // never stays stuck in "error".
+      retireUnversionedCleanupIfIdle(record);
       record.error = null;
       record.errorScope = null;
       record.failedAction = null;
@@ -396,109 +499,302 @@ export function createSupportDraftController(opts: {
       emit();
       return;
     }
+
+    if (action === "reconcile_ambiguous_put") {
+      const targetCleanupEpoch = record.dropDraftEpoch;
+      const expectedAmbiguousBody = record.ambiguousPutBody;
+      record.ambiguousReconciledEpoch = targetCleanupEpoch;
+      record.saving = true;
+      record.status = "saving";
+      record.error = null;
+      record.errorScope = null;
+      emit();
+      try {
+        const fetched = (await opts.api(`/support/threads/${record.threadId}/draft`, {})) as
+          | { body?: unknown; draftVersion?: unknown }
+          | null;
+        if (invalidated) {
+          record.saving = false;
+          return;
+        }
+        const fetchedBody = typeof fetched?.body === "string" ? fetched.body.trim() : "";
+        const fetchedVersion = typeof fetched?.draftVersion === "string" ? fetched.draftVersion : null;
+        record.ambiguousPut = false;
+        record.ambiguousPutBody = null;
+        if (!fetched || fetchedBody === "") {
+          record.savedBody = "";
+          record.serverVersion = null;
+          record.serverKnown = true;
+          if (record.dropDraftEpoch === targetCleanupEpoch) {
+            clearCleanupIntent(record);
+          }
+        } else if (
+          expectedAmbiguousBody !== null &&
+          fetchedBody === expectedAmbiguousBody &&
+          fetchedVersion !== null
+        ) {
+          // Do NOT blindly adopt a GET version as cleanupExpectedVersion (another tab could have
+          // saved the same text); stop automatic cleanup safely without unversioned DELETE.
+          record.savedBody = "";
+          record.serverVersion = null;
+          record.serverKnown = false;
+          if (record.dropDraftEpoch === targetCleanupEpoch) {
+            clearCleanupIntent(record);
+          }
+        } else {
+          record.serverVersion = null;
+          record.savedBody = "";
+          record.serverKnown = false;
+          if (record.dropDraftEpoch === targetCleanupEpoch) {
+            clearCleanupIntent(record);
+          }
+        }
+        record.writeCompletedEpoch += 1;
+      } catch {
+        if (invalidated) {
+          record.saving = false;
+          return;
+        }
+        record.serverKnown = false;
+        if (record.dropDraftEpoch === targetCleanupEpoch) {
+          clearCleanupIntent(record);
+        }
+      }
+      record.saving = false;
+      record.status = computeStatus(record);
+      emit();
+      reconcile(record);
+      return;
+    }
+
     const trimmed = record.body.trim();
     const startedDropEpoch = record.dropDraftEpoch;
+    const startedCleanupMode = record.cleanupMode;
+    const sentPutRevision = action === "put" ? record.revision : null;
     record.saving = true;
+    if (sentPutRevision !== null) {
+      record.inFlightPutRevision = sentPutRevision;
+    }
     record.status = "saving";
     record.error = null;
     record.errorScope = null;
     emit();
     try {
       if (action === "put") {
-        // This new write supersedes the earlier failed manual clear, even if its result is
-        // ambiguous. Temporary typing without a PUT must not retire the old marker.
         record.failedManualDelete = false;
-        await opts.api(`/support/threads/${record.threadId}/draft`, {
+        const expectedVersion = record.serverVersion;
+        const putRes = (await opts.api(`/support/threads/${record.threadId}/draft`, {
           method: "PUT",
-          body: { body: trimmed },
-        });
+          body: { body: trimmed, expectedVersion },
+        })) as { draftVersion?: unknown } | null;
+        if (invalidated) {
+          record.inFlightPutRevision = null;
+          record.saving = false;
+          return;
+        }
+        record.inFlightPutRevision = null;
+        const nextVer = typeof putRes?.draftVersion === "string" ? putRes.draftVersion : null;
         record.savedBody = trimmed;
+        record.serverVersion = nextVer;
+        record.ownPutVersion = nextVer;
+        record.ownPutRevision = sentPutRevision ?? record.revision;
         record.ambiguousPut = false;
+        record.ambiguousPutBody = null;
+        record.conflictDraft = null;
         if (record.body.trim() === trimmed) {
-          // Whether the box stayed at `startedRevision` or was edited and reverted back to the
-          // exact same trimmed text while PUT was in flight, the current text is now server-acked.
           record.ackedRevision = record.revision;
           record.edited = false;
         }
-        if (trimmed && record.dropDraftEpoch === startedDropEpoch) {
-          // The server holds the replacement text now, retiring only the cleanup generation that
-          // existed when this PUT started (never a newer send/discard).
-          record.dropDraftEpoch = 0;
-          record.failedCleanupEpoch = 0;
+        if (record.dropDraftEpoch !== 0) {
+          if (record.cleanupMode === "sent" && record.cleanupSentRevision !== null) {
+            if ((sentPutRevision ?? record.revision) <= record.cleanupSentRevision) {
+              if (nextVer !== null) {
+                record.cleanupExpectedVersion = nextVer;
+              }
+            } else if (trimmed) {
+              clearCleanupIntent(record);
+            }
+          } else if (record.cleanupMode === "discard" && record.dropDraftEpoch !== startedDropEpoch) {
+            if (nextVer !== null) {
+              record.cleanupExpectedVersion = nextVer;
+            }
+          } else if (trimmed && record.dropDraftEpoch === startedDropEpoch) {
+            clearCleanupIntent(record);
+          }
         }
+        record.serverKnown = true;
       } else {
-        await opts.api(`/support/threads/${record.threadId}/draft`, { method: "DELETE" });
-        record.savedBody = "";
+        const expectedVer =
+          startedDropEpoch !== 0
+            ? (startedCleanupMode === "sent"
+                ? record.cleanupExpectedVersion
+                : (record.cleanupExpectedVersion ?? record.serverVersion))
+            : record.serverVersion;
+        if (startedDropEpoch !== 0 && startedCleanupMode === "sent" && !expectedVer) {
+          record.saving = false;
+          clearCleanupIntent(record);
+          record.status = computeStatus(record);
+          emit();
+          return;
+        }
+        const isDeliberateDiscardWithoutVersion =
+          !expectedVer &&
+          ((startedDropEpoch !== 0 && startedCleanupMode === "discard") ||
+            (startedDropEpoch === 0 && record.edited && record.serverKnown && record.savedBody !== ""));
+        const deletePath = expectedVer
+          ? `/support/threads/${record.threadId}/draft?expectedVersion=${encodeURIComponent(expectedVer)}`
+          : isDeliberateDiscardWithoutVersion
+            ? `/support/threads/${record.threadId}/draft?forceDiscard=true`
+            : `/support/threads/${record.threadId}/draft`;
+        const delRes = (await opts.api(deletePath, { method: "DELETE" })) as {
+          deleted?: unknown;
+          conflict?: unknown;
+        } | null;
+        if (invalidated) {
+          record.saving = false;
+          return;
+        }
+        const conditionalMissed =
+          Boolean(expectedVer) &&
+          delRes !== null &&
+          typeof delRes === "object" &&
+          (delRes.deleted === false || delRes.conflict === true);
         record.ambiguousPut = false;
-        // The server is now confirmed empty. Retire cleanup intent so a concurrent discardDraft
-        // during DELETE cannot leave dropDraftEpoch armed and erase a newer cross-tab draft on a
-        // subsequent failed GET. Any new text typed during DELETE is persisted by reconcile().
-        record.dropDraftEpoch = 0;
-        record.failedCleanupEpoch = 0;
-        // If no further edits arrived while DELETE was in flight and the box is empty, reset
-        // `edited` so a future re-open does not treat the empty box as a local deletion of a
-        // newer draft saved in another tab.
+        record.ambiguousPutBody = null;
+        record.conflictDraft = null;
+        clearCleanupIntent(record);
+        record.savedBody = "";
+        record.serverVersion = null;
+        record.ownPutVersion = null;
+        record.ownPutRevision = 0;
+        record.serverKnown = !conditionalMissed;
         if (record.body.trim() === "") {
           record.ackedRevision = record.revision;
           record.edited = false;
         }
       }
       record.writeCompletedEpoch += 1;
-      record.serverKnown = true;
       record.error = null;
       record.errorScope = null;
       record.failedAction = null;
       record.failedManualDelete = false;
     } catch (err) {
-      // The text stays unsaved on purpose: the operator sees that it is not on the server and
-      // can send it again.
+      if (invalidated) {
+        record.inFlightPutRevision = null;
+        record.saving = false;
+        return;
+      }
+      if (action === "put") {
+        record.inFlightPutRevision = null;
+        if (isDraftVersionConflictError(err)) {
+          record.ambiguousPut = false;
+          record.ambiguousPutBody = null;
+          record.conflictDraft = extractConflictDraft(err.details);
+          if (
+            record.dropDraftEpoch !== 0 &&
+            record.cleanupMode === "sent" &&
+            record.cleanupSentRevision !== null &&
+            (sentPutRevision ?? record.revision) <= record.cleanupSentRevision &&
+            record.body.trim() === ""
+          ) {
+            const currentDraft = record.conflictDraft;
+            clearCleanupIntent(record);
+            record.conflictDraft = null;
+            record.savedBody = "";
+            record.serverVersion = currentDraft?.draftVersion ?? null;
+            record.ownPutVersion = null;
+            record.ownPutRevision = 0;
+            record.serverKnown = false;
+            record.ackedRevision = record.revision;
+            record.edited = false;
+            record.writeCompletedEpoch += 1;
+            record.error = null;
+            record.errorScope = null;
+            record.failedAction = null;
+            record.saving = false;
+            record.saveQueued = false;
+            record.status = computeStatus(record);
+            emit();
+            reconcile(record);
+            return;
+          }
+          record.error = formatError(err);
+          record.errorScope = "save";
+          record.status = "error";
+          record.saving = false;
+          record.saveQueued = false;
+          record.failedAction = "put";
+          emit();
+          reportError(record.error);
+          reconcile(record);
+          return;
+        }
+        record.ambiguousPut = true;
+        record.ambiguousPutBody = trimmed;
+        record.conflictDraft = null;
+        if (record.dropDraftEpoch !== 0) {
+          record.serverKnown = false;
+        }
+      } else if (action === "delete" && isDraftVersionConflictError(err)) {
+        const currentDraft = extractConflictDraft(err.details);
+        record.ambiguousPut = false;
+        record.ambiguousPutBody = null;
+        if (startedDropEpoch !== 0 && startedCleanupMode === "sent") {
+          clearCleanupIntent(record);
+          record.conflictDraft = currentDraft;
+          record.savedBody = "";
+          // Never silently adopt an unseen sibling draft's version into serverVersion; leave null
+          // so any subsequent save sends expectedVersion: null and surfaces explicit conflict.
+          record.serverVersion = null;
+          record.ownPutVersion = null;
+          record.ownPutRevision = 0;
+          record.serverKnown = false;
+          if (record.body.trim() === "") {
+            record.ackedRevision = record.revision;
+            record.edited = false;
+          }
+          record.writeCompletedEpoch += 1;
+          record.error = null;
+          record.errorScope = null;
+          record.failedAction = null;
+          record.failedManualDelete = false;
+          record.saving = false;
+          record.saveQueued = false;
+          record.status = computeStatus(record);
+          emit();
+          reconcile(record);
+          return;
+        }
+        record.conflictDraft = currentDraft;
+        if (startedDropEpoch !== 0) {
+          record.failedCleanupEpoch = startedDropEpoch;
+        } else {
+          record.failedManualDelete = true;
+        }
+      } else if (action === "delete" && startedDropEpoch !== 0) {
+        record.failedCleanupEpoch = startedDropEpoch;
+      } else if (action === "delete") {
+        record.failedManualDelete = true;
+      }
       record.error = formatError(err);
       record.errorScope = "save";
       record.status = "error";
       record.saving = false;
-      // The queued write belongs to the failed attempt: the retry of the operator decides again.
       record.saveQueued = false;
-      // The write that failed is remembered: it must not be repeated in a loop, but a write of
-      // another kind — the removal of a draft the server still holds — is still needed.
       record.failedAction = action;
-      if (action === "put") {
-        // The PUT outcome on the server is ambiguous until a later write confirms server state.
-        record.ambiguousPut = true;
-        if (record.dropDraftEpoch !== 0) {
-          // markSent/discardDraft arrived while this PUT was in flight: mark server state unknown
-          // so reconcile() issues the pending DELETE now.
-          record.serverKnown = false;
-        }
-      } else if (action === "delete" && startedDropEpoch !== 0) {
-        // Record which cleanup epoch failed so typing/clearing later cannot silently replay a
-        // failed DELETE after a failed reopen GET (LND-W9-R3-02).
-        record.failedCleanupEpoch = startedDropEpoch;
-      } else if (action === "delete") {
-        // Keep this across load errors and temporary typing, which clear the UI's failedAction.
-        // A later read must not silently retry this failed manual deletion against a newer draft.
-        record.failedManualDelete = true;
-      }
       emit();
-      opts.onError?.(record.error);
-      // The failed write leaves the server in an unknown state: the difference between the box
-      // and the confirmed state is looked at once more.
+      reportError(record.error);
       reconcile(record);
       return;
     }
     record.saving = false;
     record.status = computeStatus(record);
     emit();
-    // The box may have changed while the write was running: the confirmed state of the server is
-    // compared with the box again.
     reconcile(record);
   };
 
-  /**
-   * Asks for the write the current state needs. It goes out at once — the state is already known
-   * to be wrong — but never in parallel: a running write has to finish first, otherwise a late
-   * PUT would undo the cleanup that follows it.
-   */
   const requestWrite = (record: ThreadRecord) => {
+    if (invalidated) return;
     if (record.saving) {
       record.saveQueued = true;
       return;
@@ -507,36 +803,37 @@ export function createSupportDraftController(opts: {
   };
 
   const openThread = async (threadId: string): Promise<void> => {
-    if (detached) return;
+    if (detached || invalidated) return;
     const record = ensureRecord(threadId);
     activeThreadId = threadId;
     clearTimer(record);
-    // Capture read/write generations before starting GET so a late response from an older
-    // openThread or one overtaken by a PUT/DELETE can never restore stale text or clear a save error.
     const myLoadEpoch = ++record.loadEpoch;
     const startWriteCompletedEpoch = record.writeCompletedEpoch;
     const startedDuringWrite = record.saving;
     record.loadSettled = false;
-    // Always invalidate pre-reopen server freshness when starting a new GET (LND-W9-R3-02).
-    // If an overlapping write succeeds before/after this GET, its confirmation sets `serverKnown = true`
-    // and advances `writeCompletedEpoch`. If the overlapping write or this GET fails, `serverKnown`
-    // stays `false` so stale `savedBody` can never authorize a DELETE of an unseen cross-tab draft.
     record.serverKnown = false;
+    record.serverVersion = null;
+    record.ownPutVersion = null;
+    record.ownPutRevision = 0;
     if (record.errorScope !== "save") {
       record.error = null;
       record.errorScope = null;
+      record.conflictDraft = null;
     }
     record.status = "loading";
     emit();
 
     let stored = "";
+    let fetchedVersion: string | null = null;
     try {
       const draft = (await opts.api(`/support/threads/${threadId}/draft`, {})) as
-        | { body?: unknown }
+        | { body?: unknown; draftVersion?: unknown }
         | null;
+      if (invalidated) return;
       stored = typeof draft?.body === "string" ? draft.body : "";
+      fetchedVersion = typeof draft?.draftVersion === "string" ? draft.draftVersion : null;
     } catch (err) {
-      // Ignore superseded loads completely.
+      if (invalidated) return;
       if (myLoadEpoch !== record.loadEpoch) return;
       record.loadSettled = true;
       const staleAgainstWrite =
@@ -544,8 +841,6 @@ export function createSupportDraftController(opts: {
         record.saving ||
         record.writeCompletedEpoch !== startWriteCompletedEpoch;
       if (staleAgainstWrite) {
-        // A write was already running or completed while this GET was in flight: do not
-        // clobber confirmed server state or raise a spurious load error.
         if (!record.saving) {
           reconcile(record);
         } else {
@@ -555,8 +850,6 @@ export function createSupportDraftController(opts: {
         return;
       }
       if (record.dropDraftEpoch !== 0 && record.dropDraftEpoch !== record.failedCleanupEpoch) {
-        // Unattempted explicit cleanup intent (RET-05) survives initial GET failure and executes
-        // via reconcile. Previously failed cleanup attempts do not auto-replay on GET failure.
         if (record.errorScope !== "save") {
           record.error = null;
           record.errorScope = null;
@@ -565,14 +858,11 @@ export function createSupportDraftController(opts: {
         return;
       }
       if (record.edited && record.revision !== record.ackedRevision && record.body.trim()) {
-        // Do not auto-replay a PUT that already failed when a subsequent GET also fails.
         if (record.errorScope === "save" && record.failedAction === "put") {
           record.status = computeStatus(record);
           emit();
           return;
         }
-        // The operator already typed new unsaved text before GET failed: persist it via PUT instead
-        // of stranding the reply in load-error without saving.
         if (record.errorScope !== "save") {
           record.error = null;
           record.errorScope = null;
@@ -582,11 +872,8 @@ export function createSupportDraftController(opts: {
         emit();
         return;
       }
-      // If a previously failed cleanup DELETE was abandoned for a reopen that also failed,
-      // retire the stale cleanup epoch so a subsequent load retry stays strictly read-only.
       if (record.dropDraftEpoch !== 0 && record.dropDraftEpoch === record.failedCleanupEpoch) {
-        record.dropDraftEpoch = 0;
-        record.failedCleanupEpoch = 0;
+        clearCleanupIntent(record);
       }
       record.error = formatError(err);
       record.errorScope = "load";
@@ -604,35 +891,28 @@ export function createSupportDraftController(opts: {
       record.saving ||
       record.writeCompletedEpoch !== startWriteCompletedEpoch;
     if (!staleAgainstWrite) {
-      // Fresh GET with no overlapping or completed write: accept server state.
       record.serverKnown = true;
       record.savedBody = stored.trim();
+      record.serverVersion = record.savedBody ? fetchedVersion : null;
       if (record.failedManualDelete && record.dropDraftEpoch === 0 && record.body.trim() === "") {
-        // Reopening/retrying a load abandons the failed empty edit, not a newer nonempty local
-        // answer. Adopt the freshly read draft below instead of turning this read into DELETE.
-        // A direct save retry still uses performSave(), and explicit send/close cleanup stays armed.
         record.edited = false;
         record.failedManualDelete = false;
         if (record.errorScope === "save" && record.failedAction === "delete") {
           record.error = null;
           record.errorScope = null;
           record.failedAction = null;
+          record.conflictDraft = null;
         }
       }
-      // If the server is confirmed empty and no ambiguous prior PUT could still commit,
-      // any pending cleanup intent (including one registered while this GET was in flight)
-      // is already satisfied and must be retired so a later failed GET never deletes a
-      // newer cross-tab draft (LND-W9-R3-01).
       if (record.savedBody === "" && !record.ambiguousPut) {
-        record.dropDraftEpoch = 0;
-        record.failedCleanupEpoch = 0;
+        clearCleanupIntent(record);
         if (record.errorScope === "save" && record.failedAction === "delete" && record.body.trim() === "") {
           record.error = null;
           record.errorScope = null;
           record.failedAction = null;
+          record.conflictDraft = null;
         }
       }
-      // A locally typed answer or an active cleanup intent always wins over the stored draft.
       if (record.dropDraftEpoch === 0 && !record.edited) {
         record.body = stored;
       }
@@ -640,9 +920,9 @@ export function createSupportDraftController(opts: {
     if (record.errorScope !== "save") {
       record.error = null;
       record.errorScope = null;
+      record.conflictDraft = null;
     }
     if (record.dropDraftEpoch !== 0) {
-      // Explicit cleanup goes out immediately via reconcile (respecting failedAction).
       if (!record.saving) {
         reconcile(record);
       } else {
@@ -652,7 +932,6 @@ export function createSupportDraftController(opts: {
       return;
     }
     if (record.errorScope === "save") {
-      // Preserve an active save error and retry policy instead of replaying a failed write.
       record.status = computeStatus(record);
       emit();
       return;
@@ -668,22 +947,17 @@ export function createSupportDraftController(opts: {
   };
 
   const setBody = (body: string) => {
-    if (detached) return;
+    if (detached || invalidated) return;
     const record = activeThreadId ? records.get(activeThreadId) : undefined;
     if (!record) return;
     record.body = body;
-    // Every keystroke raises the revision: it tells later which exact text was sent, so the
-    // confirmation of an older text cannot clear a newer one.
     record.revision += 1;
     record.edited = true;
     record.error = null;
     record.errorScope = null;
     record.failedAction = null;
-    // Note: do NOT clear `dropDraftEpoch` on keystroke (LND-W9-R2-02). Cleanup intent is retired
-    // only after a confirmed DELETE, a confirmed replacement PUT, or a confirmed empty GET.
+    record.conflictDraft = null;
     if (!record.loadSettled) {
-      // The stored draft is still on its way: nothing is written before it is known, so a DELETE
-      // can never destroy a draft the operator never saw.
       record.status = "loading";
       emit();
       return;
@@ -699,7 +973,7 @@ export function createSupportDraftController(opts: {
   };
 
   const retry = async (): Promise<void> => {
-    if (detached) return;
+    if (detached || invalidated) return;
     const record = activeThreadId ? records.get(activeThreadId) : undefined;
     if (!record) return;
     if (record.errorScope === "load") {
@@ -713,34 +987,104 @@ export function createSupportDraftController(opts: {
       !record.serverKnown &&
       record.failedManualDelete
     ) {
-      // An overlapping openThread() invalidated serverKnown while a manual DELETE failed:
-      // re-sync server state safely (read-only) instead of stranding the UI in "dirty" or
-      // blindly deleting an unseen cross-tab draft.
       await openThread(record.threadId);
+      return;
+    }
+    if (record.errorScope === "save" && record.failedAction === "put" && record.conflictDraft === null && record.serverVersion !== null) {
+      // Server draft was deleted by another tab (409 with currentDraft: null): explicit retry
+      // clears stale serverVersion so the user's preserved text can be saved cleanly.
+      await resolveConflictOverwrite(record.threadId);
       return;
     }
     await performSave(record, { explicitRetry: true });
   };
 
-  const markSent = (threadId: string, sentRevision: number) => {
+  const resolveConflictOverwrite = async (threadId: string): Promise<void> => {
+    if (detached || invalidated) return;
+    const record = records.get(threadId);
+    if (!record) return;
+    if (!record.conflictDraft && !(record.errorScope === "save" && record.failedAction === "put")) {
+      return;
+    }
+    clearTimer(record);
+    if (record.conflictDraft) {
+      record.serverVersion = record.conflictDraft.draftVersion;
+      record.serverKnown = true;
+    } else {
+      record.serverVersion = null;
+      record.savedBody = "";
+      record.serverKnown = true;
+    }
+    record.conflictDraft = null;
+    record.error = null;
+    record.errorScope = null;
+    record.failedAction = null;
+    await performSave(record, { explicitRetry: true });
+  };
+
+  const resolveConflictAdoptServer = (threadId: string): void => {
+    if (detached || invalidated) return;
+    const record = records.get(threadId);
+    if (!record || !record.conflictDraft) return;
+    clearTimer(record);
+    const adopted = record.conflictDraft;
+    record.body = adopted.body;
+    record.savedBody = adopted.body.trim();
+    record.serverVersion = adopted.draftVersion;
+    record.serverKnown = true;
+    record.ownPutVersion = null;
+    record.ownPutRevision = 0;
+    record.revision += 1;
+    record.ackedRevision = record.revision;
+    record.edited = false;
+    record.ambiguousPut = false;
+    record.ambiguousPutBody = null;
+    record.conflictDraft = null;
+    record.error = null;
+    record.errorScope = null;
+    record.failedAction = null;
+    record.failedManualDelete = false;
+    clearCleanupIntent(record);
+    record.status = computeStatus(record);
+    emit();
+  };
+
+  const markSent = (
+    threadId: string,
+    sentRevision: number,
+    capturedServerVersion?: string | null,
+  ) => {
+    if (invalidated) return;
     const record = records.get(threadId);
     if (!record) return;
     if (!Number.isFinite(sentRevision)) {
-      // Without a revision the controller cannot tell which text was sent, so it keeps the
-      // content of the box: destroying the work of the operator is worse than a stale draft.
       if (pendingAction(record)) scheduleSave(record);
       return;
     }
+    const ownPutEligible =
+      record.ownPutVersion !== null && record.ownPutRevision <= sentRevision
+        ? record.ownPutVersion
+        : null;
+    // Prefer an eligible own-PUT version that completed between capture and send ACK over an older
+    // captured token, while never adopting a late GET version.
+    const expected =
+      ownPutEligible ??
+      (capturedServerVersion !== undefined
+        ? capturedServerVersion
+        : (record.loadSettled && !record.edited && sentRevision === record.revision
+          ? record.serverVersion
+          : null));
     const hadAmbiguousPut = record.ambiguousPut || record.failedAction === "put";
     const serverAlreadyEmpty = isConfirmedEmptyServer(record) && !hadAmbiguousPut;
+
     if (sentRevision !== record.revision) {
-      // The operator changed the box while the message was on its way. Still record cleanup
-      // intent for the sent draft (unless the server is already confirmed empty) so clearing the
-      // box before POST ack or before PUT confirmation cannot strand the old draft on the server.
       if (hadAmbiguousPut) record.serverKnown = false;
       if (!serverAlreadyEmpty) {
         record.dropDraftEpoch = ++record.intentEpoch;
         record.failedCleanupEpoch = 0;
+        record.cleanupExpectedVersion = expected;
+        record.cleanupSentRevision = sentRevision;
+        record.cleanupMode = "sent";
       }
       if (!record.body.trim()) {
         clearTimer(record);
@@ -748,31 +1092,40 @@ export function createSupportDraftController(opts: {
         record.error = null;
         record.errorScope = null;
         record.failedAction = null;
+        record.conflictDraft = null;
         record.status = computeStatus(record);
         emit();
-        requestWrite(record);
+        if (!serverAlreadyEmpty) {
+          requestWrite(record);
+        }
         return;
       }
       if (pendingAction(record) && record.timer === null) scheduleSave(record);
       return;
     }
-    // The box still holds the answer that was just sent: it must not survive as a draft.
+
     clearTimer(record);
     record.body = "";
     record.edited = false;
     if (hadAmbiguousPut) record.serverKnown = false;
     record.dropDraftEpoch = serverAlreadyEmpty ? 0 : ++record.intentEpoch;
     record.failedCleanupEpoch = 0;
+    record.cleanupExpectedVersion = serverAlreadyEmpty ? null : expected;
+    record.cleanupSentRevision = serverAlreadyEmpty ? null : sentRevision;
+    record.cleanupMode = serverAlreadyEmpty ? null : "sent";
     record.error = null;
     record.errorScope = null;
     record.failedAction = null;
+    record.conflictDraft = null;
     record.status = computeStatus(record);
     emit();
-    // The cleanup must not wait for the debounce, but it must not overtake a running write.
-    requestWrite(record);
+    if (!serverAlreadyEmpty) {
+      requestWrite(record);
+    }
   };
 
   const discardDraft = (threadId: string) => {
+    if (invalidated) return;
     const record = records.get(threadId);
     if (!record) return;
     const hadAmbiguousPut = record.ambiguousPut || record.failedAction === "put";
@@ -783,24 +1136,42 @@ export function createSupportDraftController(opts: {
     if (hadAmbiguousPut) record.serverKnown = false;
     record.dropDraftEpoch = serverAlreadyEmpty ? 0 : ++record.intentEpoch;
     record.failedCleanupEpoch = 0;
+    record.cleanupExpectedVersion = serverAlreadyEmpty ? null : record.serverVersion;
+    record.cleanupSentRevision = null;
+    record.cleanupMode = serverAlreadyEmpty ? null : "discard";
     record.error = null;
     record.errorScope = null;
     record.failedAction = null;
+    record.conflictDraft = null;
     record.status = computeStatus(record);
     emit();
-    requestWrite(record);
+    if (!serverAlreadyEmpty) {
+      requestWrite(record);
+    }
   };
 
+  const getServerVersion = (threadId: string): string | null =>
+    records.get(threadId)?.serverVersion ?? null;
+
   const reattach = (nextOnError?: (message: string) => void) => {
+    if (invalidated) return;
     detached = false;
     if (nextOnError !== undefined) onErrorHandler = nextOnError;
     emit();
   };
 
+  const abortAll = () => {
+    invalidated = true;
+    detached = true;
+    listeners.clear();
+    for (const record of records.values()) {
+      clearTimer(record);
+    }
+    records.clear();
+  };
+
   const dispose = () => {
-    // Detach UI listeners and silence toasts, but never drop pending debounced edits or
-    // in-flight sent-cleanups (LND-PRE-07): flush pending timers immediately and retain
-    // records so a post-unmount markSent() or settled GET can finish cleanly.
+    if (invalidated) return;
     detached = true;
     listeners.clear();
     for (const record of records.values()) {
@@ -832,7 +1203,11 @@ export function createSupportDraftController(opts: {
     retry,
     markSent,
     discardDraft,
+    getServerVersion,
+    resolveConflictOverwrite,
+    resolveConflictAdoptServer,
     reattach,
     dispose,
+    abortAll,
   };
 }

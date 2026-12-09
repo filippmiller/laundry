@@ -1,9 +1,18 @@
 FROM node:24-alpine
 WORKDIR /app
+ARG APP_GIT_SHA=unknown
+ARG APP_GIT_TREE=unknown
+ARG APP_BUILD_ID=unknown
+ARG APP_IMAGE_DIGEST=
+ENV APP_GIT_SHA=$APP_GIT_SHA \
+    APP_GIT_TREE=$APP_GIT_TREE \
+    APP_BUILD_ID=$APP_BUILD_ID \
+    APP_IMAGE_DIGEST=$APP_IMAGE_DIGEST \
+    EVIDENCE_STORAGE_DIR=/app/.evidence-storage
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev=false
 COPY . .
-RUN npm run web:build && mkdir -p /app/.media && chown -R node:node /app
+RUN npm run web:build && mkdir -p /app/.evidence-storage && chown -R node:node /app
 USER node
 ENV NODE_ENV=production
 EXPOSE 3000

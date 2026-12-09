@@ -18,7 +18,13 @@ import {
   Star,
   ThumbsUp,
 } from "lucide-react";
-import { ApiError, api, dt, money } from "../api";
+import { ApiError, api, apiRaw, dt, money } from "../api";
+import {
+  getActiveActorScope,
+  getActiveSessionId,
+  getSessionGeneration,
+  subscribeSessionInvalidation,
+} from "../lib/session-lifecycle";
 import { ModalDialog } from "../components/ModalDialog";
 import { Badge, type BadgeTone } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
@@ -175,14 +181,14 @@ const SUPPORT_LIST_PAGE_SIZE = 50;
 async function fetchPaginatedList<T>(
   path: string,
   keys: string[],
-  options: { cursor?: string | null; query?: string } = {},
+  options: { cursor?: string | null; query?: string; actorScope?: string | null } = {},
 ): Promise<{ items: T[]; totalCount: number; nextCursor: string | null; hasMore: boolean }> {
   const params = new URLSearchParams({ limit: String(SUPPORT_LIST_PAGE_SIZE) });
   if (options.cursor) params.set("cursor", options.cursor);
   if (options.query?.trim()) params.set("query", options.query.trim());
-  const response = await fetch(`/api/v1${path}?${params.toString()}`, {
+  const response = await apiRaw(`${path}?${params.toString()}`, {
     method: "GET",
-    credentials: "include",
+    ...(options.actorScope ? { actorScope: options.actorScope } : {}),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -313,12 +319,23 @@ const DRAFT_STATUS_TONES: Record<SupportDraftStatus, BadgeTone> = {
   error: "danger",
 };
 
-// Per-identity draft controller registry keyed by `${organizationId}:${userId}` so remounting
-// SupportClaimsWorkspace for the same operator re-attaches to the same serialized write queue
-// while switching users or tenants never inherits another operator's local drafts or fires
-// cookie-authenticated writes under a different logged-in session (LND-PRE-07).
+// Per-session draft controller registry keyed by `${actorScope}:${sessionId ?? sessionGeneration}`
+// so remounting SupportClaimsWorkspace in the same login session re-attaches to the same
+// serialized write queue while logout, same-actor re-login, or switching users/tenants
+// immediately aborts all background controllers via the central auth session lifecycle.
 const sharedSupportDraftControllers = new Map<string, SupportDraftController>();
-let activeSupportActorScope: string | null = null;
+const unscopedSupportDraftControllers = new Set<SupportDraftController>();
+
+subscribeSessionInvalidation(() => {
+  for (const controller of sharedSupportDraftControllers.values()) {
+    controller.abortAll();
+  }
+  sharedSupportDraftControllers.clear();
+  for (const controller of unscopedSupportDraftControllers) {
+    controller.abortAll();
+  }
+  unscopedSupportDraftControllers.clear();
+});
 
 export function SupportClaimsWorkspace({
   notify,
@@ -405,9 +422,13 @@ export function SupportClaimsWorkspace({
   const claimReqRef = useRef(0);
   const threadsListReqRef = useRef(0);
   const claimsListReqRef = useRef(0);
-  // The thread the operator looks at right now. The refresh that follows a sent message must not
-  // pull the selection back to that thread when another one was opened in the meantime.
+  const reviewsReqRef = useRef(0);
+  const searchReqRef = useRef(0);
+  const evidenceReqRef = useRef(0);
+  // The thread/claim the operator looks at right now. Refreshes after async actions must not
+  // pull the selection back when another thread or claim was opened in the meantime.
   const selectedThreadIdRef = useRef<string | null>(null);
+  const selectedClaimIdRef = useRef<string | null>(null);
 
   /**
    * The reply draft is saved on the server by a plain state machine
@@ -419,38 +440,59 @@ export function SupportClaimsWorkspace({
   notifyRef.current = notify;
   const mountedRef = useRef(true);
   const draftControllerRef = useRef<SupportDraftController | null>(null);
-  const draftControllerScopeRef = useRef<string | undefined>(actorScope);
-  if (actorScope && activeSupportActorScope !== actorScope) {
-    activeSupportActorScope = actorScope;
-  }
+  const draftControllerKeyRef = useRef<string | null>(null);
+  const draftControllerGenRef = useRef<number>(getSessionGeneration());
   const getDraftController = useCallback(() => {
-    if (draftControllerRef.current && draftControllerScopeRef.current === actorScope) {
+    const currentGen = getSessionGeneration();
+    const currentSessionId = getActiveSessionId();
+    const controllerKey = actorScope ? `${actorScope}:${currentSessionId ?? currentGen}` : null;
+    if (
+      draftControllerRef.current &&
+      draftControllerKeyRef.current === controllerKey &&
+      draftControllerGenRef.current === currentGen &&
+      (controllerKey
+        ? sharedSupportDraftControllers.get(controllerKey) === draftControllerRef.current
+        : unscopedSupportDraftControllers.has(draftControllerRef.current))
+    ) {
       return draftControllerRef.current;
     }
-    draftControllerScopeRef.current = actorScope;
+    draftControllerKeyRef.current = controllerKey;
+    draftControllerGenRef.current = currentGen;
     const scopedApi: typeof api = (path, options) => {
-      if (actorScope && activeSupportActorScope && activeSupportActorScope !== actorScope) {
+      if (getSessionGeneration() !== currentGen) {
+        return Promise.reject(new Error("SESSION_INVALIDATED"));
+      }
+      if (currentSessionId && getActiveSessionId() && getActiveSessionId() !== currentSessionId) {
+        return Promise.reject(new Error("SESSION_INVALIDATED"));
+      }
+      if (actorScope && getActiveActorScope() && getActiveActorScope() !== actorScope) {
         return Promise.reject(new Error("ACTOR_SCOPE_CHANGED"));
       }
-      return api(path, options);
+      return api(path, {
+        ...options,
+        ...(actorScope ? { actorScope } : {}),
+        ...(currentSessionId ? { sessionId: currentSessionId } : {}),
+      });
     };
-    if (actorScope) {
-      let scoped = sharedSupportDraftControllers.get(actorScope);
-      if (!scoped) {
-        scoped = createSupportDraftController({
+    if (controllerKey) {
+      let controller = sharedSupportDraftControllers.get(controllerKey);
+      if (!controller) {
+        controller = createSupportDraftController({
           api: scopedApi,
           formatError,
           onError: message => notifyRef.current({ kind: "error", text: message }),
         });
-        sharedSupportDraftControllers.set(actorScope, scoped);
+        sharedSupportDraftControllers.set(controllerKey, controller);
       }
-      draftControllerRef.current = scoped;
+      draftControllerRef.current = controller;
     } else {
-      draftControllerRef.current = createSupportDraftController({
+      const controller = createSupportDraftController({
         api: scopedApi,
         formatError,
         onError: message => notifyRef.current({ kind: "error", text: message }),
       });
+      unscopedSupportDraftControllers.add(controller);
+      draftControllerRef.current = controller;
     }
     return draftControllerRef.current;
   }, [actorScope]);
@@ -462,23 +504,36 @@ export function SupportClaimsWorkspace({
     error: null,
     errorScope: null,
     revision: 0,
+    serverVersion: null,
+    conflictDraft: null,
   });
 
   useEffect(() => {
     mountedRef.current = true;
     const controller = getDraftController();
-    controller.reattach(message => notifyRef.current({ kind: "error", text: message }));
+    controller.reattach(message => {
+      if (mountedRef.current) notifyRef.current({ kind: "error", text: message });
+    });
     setDraftSnap(controller.getSnapshot());
-    const unsubscribe = controller.subscribe(setDraftSnap);
+    const unsubscribe = controller.subscribe(snap => {
+      if (mountedRef.current) setDraftSnap(snap);
+    });
     return () => {
       mountedRef.current = false;
+      threadReqRef.current += 1;
+      claimReqRef.current += 1;
+      threadsListReqRef.current += 1;
+      claimsListReqRef.current += 1;
+      reviewsReqRef.current += 1;
+      searchReqRef.current += 1;
+      evidenceReqRef.current += 1;
       unsubscribe();
       controller.dispose();
       if (draftControllerRef.current === controller) {
         draftControllerRef.current = null;
       }
     };
-  }, [getDraftController]);
+  }, [actorScope, getDraftController]);
 
   const activeThreadId = threadDetail && threadDetail.thread.id === selectedThreadId ? selectedThreadId : null;
   const draftIsActive = Boolean(activeThreadId) && draftSnap.threadId === activeThreadId;
@@ -513,12 +568,15 @@ export function SupportClaimsWorkspace({
 
   const handleOpenEvidence = useCallback(
     async (assetId: string, label?: string) => {
+      if (!mountedRef.current) return;
+      const reqId = ++evidenceReqRef.current;
       setOpeningEvidenceId(assetId);
       try {
-        const response = await fetch(`/api/v1/evidence/${encodeURIComponent(assetId)}/content`, {
+        const response = await apiRaw(`/evidence/${encodeURIComponent(assetId)}/content`, {
           method: "GET",
-          credentials: "include",
+          ...(actorScope ? { actorScope } : {}),
         });
+        if (!mountedRef.current || evidenceReqRef.current !== reqId) return;
         if (!response.ok) {
           const payload = await response.json().catch(() => ({}));
           throw new ApiError(
@@ -528,8 +586,13 @@ export function SupportClaimsWorkspace({
           );
         }
         const blob = await response.blob();
+        if (!mountedRef.current || evidenceReqRef.current !== reqId) return;
         const mimeType = response.headers.get("Content-Type") || blob.type || "application/octet-stream";
         const blobUrl = URL.createObjectURL(blob);
+        if (!mountedRef.current || evidenceReqRef.current !== reqId) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
         setEvidencePreview((prev) => {
           if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
           return {
@@ -540,15 +603,19 @@ export function SupportClaimsWorkspace({
           };
         });
       } catch (err) {
+        if (!mountedRef.current || evidenceReqRef.current !== reqId) return;
         notify({ kind: "error", text: formatError(err) });
       } finally {
-        setOpeningEvidenceId(null);
+        if (mountedRef.current && evidenceReqRef.current === reqId) {
+          setOpeningEvidenceId(null);
+        }
       }
     },
-    [notify],
+    [actorScope, notify],
   );
 
   const loadThreads = useCallback(async (queryOverride?: string) => {
+    if (!mountedRef.current) return;
     const reqId = ++threadsListReqRef.current;
     const queryText = queryOverride !== undefined ? queryOverride : appliedThreadsSearch;
     setLoadingThreads(true);
@@ -556,37 +623,37 @@ export function SupportClaimsWorkspace({
       const page = await fetchPaginatedList<SupportThread>(
         "/support/threads",
         ["threads", "items", "data"],
-        { query: queryText },
+        { query: queryText, actorScope },
       );
-      if (threadsListReqRef.current !== reqId) return;
+      if (!mountedRef.current || threadsListReqRef.current !== reqId) return;
       setThreads(page.items);
       setThreadsTotalCount(page.totalCount);
       setThreadsNextCursor(page.nextCursor);
       setThreadsHasMore(page.hasMore);
       setThreadsLoadError(null);
     } catch (err) {
-      if (threadsListReqRef.current !== reqId) return;
+      if (!mountedRef.current || threadsListReqRef.current !== reqId) return;
       const msg = formatError(err);
       setThreadsLoadError(msg);
       notify({ kind: "error", text: msg });
     } finally {
-      if (threadsListReqRef.current === reqId) {
+      if (mountedRef.current && threadsListReqRef.current === reqId) {
         setLoadingThreads(false);
       }
     }
-  }, [appliedThreadsSearch, notify]);
+  }, [actorScope, appliedThreadsSearch, notify]);
 
   const loadMoreThreads = useCallback(async () => {
-    if (!threadsNextCursor) return;
+    if (!mountedRef.current || !threadsNextCursor) return;
     const reqId = ++threadsListReqRef.current;
     setLoadingMoreThreads(true);
     try {
       const page = await fetchPaginatedList<SupportThread>(
         "/support/threads",
         ["threads", "items", "data"],
-        { cursor: threadsNextCursor, query: appliedThreadsSearch },
+        { cursor: threadsNextCursor, query: appliedThreadsSearch, actorScope },
       );
-      if (threadsListReqRef.current !== reqId) return;
+      if (!mountedRef.current || threadsListReqRef.current !== reqId) return;
       setThreads((prev) => {
         const seen = new Set(prev.map((item) => item.id));
         return [...prev, ...page.items.filter((item) => !seen.has(item.id))];
@@ -596,29 +663,31 @@ export function SupportClaimsWorkspace({
       setThreadsHasMore(page.hasMore);
       setThreadsLoadError(null);
     } catch (err) {
-      if (threadsListReqRef.current !== reqId) return;
+      if (!mountedRef.current || threadsListReqRef.current !== reqId) return;
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      if (threadsListReqRef.current === reqId) {
+      if (mountedRef.current && threadsListReqRef.current === reqId) {
         setLoadingMoreThreads(false);
       }
     }
-  }, [threadsNextCursor, appliedThreadsSearch, notify]);
+  }, [actorScope, threadsNextCursor, appliedThreadsSearch, notify]);
 
   const loadThreadDetail = useCallback(
     async (threadId: string) => {
+      if (!mountedRef.current) return;
       const reqId = ++threadReqRef.current;
       setSelectedThreadId(threadId);
       selectedThreadIdRef.current = threadId;
       setThreadDetail(null);
       setLoadingThreadDetail(true);
+      setLoadingEarlierMessages(false);
       // The draft of the thread is loaded next to the thread itself: the reply box shows it as
       // soon as it arrives, and until then the autosave stays idle instead of deleting a draft
       // that the operator never saw.
       void getDraftController().openThread(threadId);
       try {
         const res = await api<Record<string, unknown>>(`/support/threads/${threadId}`);
-        if (threadReqRef.current !== reqId) return;
+        if (!mountedRef.current || threadReqRef.current !== reqId) return;
         const thread = (res.thread as SupportThread | undefined) ?? (res as unknown as SupportThread);
         const messages = unwrapList<SupportMessage>(res.messages ?? res, ["messages", "items"]);
         setThreadDetail({
@@ -629,10 +698,10 @@ export function SupportClaimsWorkspace({
           totalMessages: typeof res.totalMessages === "number" ? res.totalMessages : messages.length,
         });
       } catch (err) {
-        if (threadReqRef.current !== reqId) return;
+        if (!mountedRef.current || threadReqRef.current !== reqId) return;
         notify({ kind: "error", text: formatError(err) });
       } finally {
-        if (threadReqRef.current === reqId) {
+        if (mountedRef.current && threadReqRef.current === reqId) {
           setLoadingThreadDetail(false);
         }
       }
@@ -649,7 +718,7 @@ export function SupportClaimsWorkspace({
   }, [threadDetail]);
 
   const loadEarlierThreadMessages = useCallback(async () => {
-    if (!threadDetail?.earlierCursor || !selectedThreadId || threadDetail.thread.id !== selectedThreadId) return;
+    if (!mountedRef.current || !threadDetail?.earlierCursor || !selectedThreadId || threadDetail.thread.id !== selectedThreadId) return;
     const targetId = threadDetail.thread.id;
     const reqId = threadReqRef.current;
     setLoadingEarlierMessages(true);
@@ -657,7 +726,7 @@ export function SupportClaimsWorkspace({
       const res = await api<Record<string, unknown>>(
         `/support/threads/${targetId}?beforeCursor=${encodeURIComponent(threadDetail.earlierCursor)}`,
       );
-      if (threadReqRef.current !== reqId) return;
+      if (!mountedRef.current || threadReqRef.current !== reqId) return;
       const earlier = unwrapList<SupportMessage>(res.messages ?? res, ["messages", "items"]);
       setThreadDetail((prev) => {
         if (!prev || prev.thread.id !== targetId) return prev;
@@ -672,14 +741,17 @@ export function SupportClaimsWorkspace({
         };
       });
     } catch (err) {
-      if (threadReqRef.current !== reqId) return;
+      if (!mountedRef.current || threadReqRef.current !== reqId) return;
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      setLoadingEarlierMessages(false);
+      if (mountedRef.current && threadReqRef.current === reqId) {
+        setLoadingEarlierMessages(false);
+      }
     }
   }, [threadDetail, selectedThreadId, notify]);
 
   const loadClaims = useCallback(async (queryOverride?: string) => {
+    if (!mountedRef.current) return;
     const reqId = ++claimsListReqRef.current;
     const queryText = queryOverride !== undefined ? queryOverride : appliedClaimsSearch;
     setLoadingClaims(true);
@@ -687,37 +759,37 @@ export function SupportClaimsWorkspace({
       const page = await fetchPaginatedList<ClaimSummary>(
         "/claims",
         ["claims", "items", "data"],
-        { query: queryText },
+        { query: queryText, actorScope },
       );
-      if (claimsListReqRef.current !== reqId) return;
+      if (!mountedRef.current || claimsListReqRef.current !== reqId) return;
       setClaims(page.items);
       setClaimsTotalCount(page.totalCount);
       setClaimsNextCursor(page.nextCursor);
       setClaimsHasMore(page.hasMore);
       setClaimsLoadError(null);
     } catch (err) {
-      if (claimsListReqRef.current !== reqId) return;
+      if (!mountedRef.current || claimsListReqRef.current !== reqId) return;
       const msg = formatError(err);
       setClaimsLoadError(msg);
       notify({ kind: "error", text: msg });
     } finally {
-      if (claimsListReqRef.current === reqId) {
+      if (mountedRef.current && claimsListReqRef.current === reqId) {
         setLoadingClaims(false);
       }
     }
-  }, [appliedClaimsSearch, notify]);
+  }, [actorScope, appliedClaimsSearch, notify]);
 
   const loadMoreClaims = useCallback(async () => {
-    if (!claimsNextCursor) return;
+    if (!mountedRef.current || !claimsNextCursor) return;
     const reqId = ++claimsListReqRef.current;
     setLoadingMoreClaims(true);
     try {
       const page = await fetchPaginatedList<ClaimSummary>(
         "/claims",
         ["claims", "items", "data"],
-        { cursor: claimsNextCursor, query: appliedClaimsSearch },
+        { cursor: claimsNextCursor, query: appliedClaimsSearch, actorScope },
       );
-      if (claimsListReqRef.current !== reqId) return;
+      if (!mountedRef.current || claimsListReqRef.current !== reqId) return;
       setClaims((prev) => {
         const seen = new Set(prev.map((item) => item.id));
         return [...prev, ...page.items.filter((item) => !seen.has(item.id))];
@@ -727,19 +799,21 @@ export function SupportClaimsWorkspace({
       setClaimsHasMore(page.hasMore);
       setClaimsLoadError(null);
     } catch (err) {
-      if (claimsListReqRef.current !== reqId) return;
+      if (!mountedRef.current || claimsListReqRef.current !== reqId) return;
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      if (claimsListReqRef.current === reqId) {
+      if (mountedRef.current && claimsListReqRef.current === reqId) {
         setLoadingMoreClaims(false);
       }
     }
-  }, [claimsNextCursor, appliedClaimsSearch, notify]);
+  }, [actorScope, claimsNextCursor, appliedClaimsSearch, notify]);
 
   const loadClaimAndEvidence = useCallback(
     async (claimId: string, knownOrderId?: string) => {
+      if (!mountedRef.current) return;
       const reqId = ++claimReqRef.current;
       setSelectedClaimId(claimId);
+      selectedClaimIdRef.current = claimId;
       setClaimDetail(null);
       setOrderEvidence([]);
       setLoadingClaimDetail(true);
@@ -750,7 +824,7 @@ export function SupportClaimsWorkspace({
           : Promise.resolve(null);
 
         const [claimRes, preloadedEvidenceRes] = await Promise.all([claimPromise, evidencePromise]);
-        if (claimReqRef.current !== reqId) return;
+        if (!mountedRef.current || claimReqRef.current !== reqId) return;
 
         const claimObj = (claimRes.claim as ClaimSummary | undefined) ?? (claimRes as unknown as ClaimSummary);
         const items = unwrapList<ClaimItem>(claimRes.items, ["items"]);
@@ -767,14 +841,14 @@ export function SupportClaimsWorkspace({
         let evidenceRes = preloadedEvidenceRes;
         if (!evidenceRes && claimObj?.orderId) {
           evidenceRes = await api<unknown>(`/evidence/order/${claimObj.orderId}`);
-          if (claimReqRef.current !== reqId) return;
+          if (!mountedRef.current || claimReqRef.current !== reqId) return;
         }
         setOrderEvidence(unwrapList<EvidenceAsset>(evidenceRes, ["assets", "evidence", "items"]));
       } catch (err) {
-        if (claimReqRef.current !== reqId) return;
+        if (!mountedRef.current || claimReqRef.current !== reqId) return;
         notify({ kind: "error", text: formatError(err) });
       } finally {
-        if (claimReqRef.current === reqId) {
+        if (mountedRef.current && claimReqRef.current === reqId) {
           setLoadingClaimDetail(false);
         }
       }
@@ -783,14 +857,20 @@ export function SupportClaimsWorkspace({
   );
 
   const loadReviews = useCallback(async () => {
+    if (!mountedRef.current) return;
+    const reqId = ++reviewsReqRef.current;
     setLoadingReviews(true);
     try {
       const res = await api<unknown>("/reviews");
+      if (!mountedRef.current || reviewsReqRef.current !== reqId) return;
       setReviews(unwrapList<ReviewItem>(res, ["reviews", "items", "data"]));
     } catch (err) {
+      if (!mountedRef.current || reviewsReqRef.current !== reqId) return;
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      setLoadingReviews(false);
+      if (mountedRef.current && reviewsReqRef.current === reqId) {
+        setLoadingReviews(false);
+      }
     }
   }, [notify]);
 
@@ -802,20 +882,26 @@ export function SupportClaimsWorkspace({
 
   async function handleOrderSearch(e: FormEvent) {
     e.preventDefault();
+    if (!mountedRef.current) return;
     const trimmed = orderQuery.trim();
     if (trimmed.length < 4) {
       notify({ kind: "error", text: "Введите минимум 4 символа номера заказа (LA-...) или телефона (+7...)" });
       return;
     }
+    const reqId = ++searchReqRef.current;
     setSearchingOrders(true);
     setHasSearchedOrders(true);
     try {
       const res = await api<unknown>(`/support/orders?query=${encodeURIComponent(trimmed)}`);
+      if (!mountedRef.current || searchReqRef.current !== reqId) return;
       setFoundOrders(unwrapList<SupportOrder>(res, ["orders", "items", "data"]));
     } catch (err) {
+      if (!mountedRef.current || searchReqRef.current !== reqId) return;
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      setSearchingOrders(false);
+      if (mountedRef.current && searchReqRef.current === reqId) {
+        setSearchingOrders(false);
+      }
     }
   }
 
@@ -850,19 +936,21 @@ export function SupportClaimsWorkspace({
       });
       const createdThread = (res.thread as SupportThread | undefined) ?? (res as unknown as SupportThread);
       const createdId = (typeof res.threadId === "string" ? res.threadId : undefined) ?? createdThread?.id;
+      if (!mountedRef.current) return;
       setTicketOrder(null);
       setTicketSubject("");
       setTicketBody("");
       notify({ kind: "ok", text: `Обращение по заказу ${ticketOrder.publicNumber} зарегистрировано` });
       await loadThreads();
+      if (!mountedRef.current) return;
       if (createdId) {
         await loadThreadDetail(createdId);
-        setActiveSection("threads");
+        if (mountedRef.current) setActiveSection("threads");
       }
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setCreatingTicket(false);
+      if (mountedRef.current) setCreatingTicket(false);
     }
   }
 
@@ -871,9 +959,9 @@ export function SupportClaimsWorkspace({
     if (!threadDetail || threadDetail.thread.id !== selectedThreadId) return;
     const targetThreadId = threadDetail.thread.id;
     const draftController = getDraftController();
-    // The reply box stays editable while the message is on its way. The revision pins the exact
-    // text that is sent, so the confirmation of the message cannot clear a text that was typed
-    // in the meantime.
+    // The reply box stays editable while the message is on its way. Both local revision and
+    // server draft version pin the exact draft that is sent, so delayed ack cannot erase a newer
+    // draft from this tab or another tab (LND-R2-01, N00-Q03).
     const draftSnapshot = draftController.getSnapshot();
     const sourceText =
       draftSnapshot.threadId === targetThreadId ? draftSnapshot.body : replyText;
@@ -883,16 +971,16 @@ export function SupportClaimsWorkspace({
       return;
     }
     const capturedRevision = draftSnapshot.revision;
+    const capturedServerVersion = draftController.getServerVersion(targetThreadId);
     setSendingReply(true);
     try {
       await api(`/support/threads/${targetThreadId}/messages`, {
         method: "POST",
         body: { body: trimmed },
       });
-      // The sent answer is no longer a draft: the controller drops it on the server, but only
-      // the revision that was really sent — a newer text stays in the box and is saved.
-      // Must run even if the workspace unmounted while the POST was in flight (LND-PRE-07).
-      draftController.markSent(targetThreadId, capturedRevision);
+      // The sent answer is no longer a draft: the controller drops only the pinned server version
+      // that was really sent. Must run even if the workspace unmounted while POST was in flight.
+      draftController.markSent(targetThreadId, capturedRevision, capturedServerVersion);
       if (!mountedRef.current) return;
       notify({ kind: "ok", text: "Сообщение отправлено клиенту" });
       await loadThreads();
@@ -912,6 +1000,7 @@ export function SupportClaimsWorkspace({
   async function handleCloseThread() {
     if (!threadDetail || threadDetail.thread.id !== selectedThreadId) return;
     const targetThreadId = threadDetail.thread.id;
+    const draftController = getDraftController();
     // The route requires a reason of at least three characters: an empty body was rejected with
     // 400, so the "Закрыть обращение" button never worked.
     const reason = closeReason.trim();
@@ -925,22 +1014,24 @@ export function SupportClaimsWorkspace({
         method: "POST",
         body: { reason },
       });
+      // A closed thread has no answer left to write: drop local draft state even if unmounted.
+      draftController.discardDraft(targetThreadId);
+      if (!mountedRef.current) return;
       notify({ kind: "ok", text: "Обращение закрыто" });
       setCloseReasonDrafts((prev) => {
         const next = { ...prev };
         delete next[targetThreadId];
         return next;
       });
-      // A closed thread has no answer left to write: the draft goes with it.
-      getDraftController().discardDraft(targetThreadId);
       await loadThreads();
+      if (!mountedRef.current) return;
       if (selectedThreadIdRef.current === targetThreadId) {
         await loadThreadDetail(targetThreadId);
       }
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setClosingThread(false);
+      if (mountedRef.current) setClosingThread(false);
     }
   }
 
@@ -956,12 +1047,16 @@ export function SupportClaimsWorkspace({
     setReopeningThread(true);
     try {
       await api(`/support/threads/${targetThreadId}/reopen`, { method: "POST", body: {} });
+      if (!mountedRef.current) return;
       notify({ kind: "ok", text: "Обращение переоткрыто" });
-      await Promise.all([loadThreadDetail(targetThreadId), loadThreads()]);
+      await Promise.all([
+        selectedThreadIdRef.current === targetThreadId ? loadThreadDetail(targetThreadId) : Promise.resolve(),
+        loadThreads(),
+      ]);
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setReopeningThread(false);
+      if (mountedRef.current) setReopeningThread(false);
     }
   }
 
@@ -982,17 +1077,20 @@ export function SupportClaimsWorkspace({
         method: "POST",
         body: { amountKopeks },
       });
+      if (!mountedRef.current) return;
       setCompModalOpen(false);
       setCompRub("");
       notify({ kind: "ok", text: `Компенсация ${money(amountKopeks)} предложена` });
       await Promise.all([
         loadClaims(),
-        loadClaimAndEvidence(targetClaimId, targetOrderId),
+        selectedClaimIdRef.current === targetClaimId
+          ? loadClaimAndEvidence(targetClaimId, targetOrderId)
+          : Promise.resolve(),
       ]);
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setSubmittingComp(false);
+      if (mountedRef.current) setSubmittingComp(false);
     }
   }
 
@@ -1015,17 +1113,20 @@ export function SupportClaimsWorkspace({
           rationale,
         },
       });
+      if (!mountedRef.current) return;
       setDecisionModalOpen(false);
       setDecisionRationale("");
       notify({ kind: "ok", text: "Решение по претензии вынесено" });
       await Promise.all([
         loadClaims(),
-        loadClaimAndEvidence(targetClaimId, targetOrderId),
+        selectedClaimIdRef.current === targetClaimId
+          ? loadClaimAndEvidence(targetClaimId, targetOrderId)
+          : Promise.resolve(),
       ]);
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setSubmittingDecision(false);
+      if (mountedRef.current) setSubmittingDecision(false);
     }
   }
 
@@ -1045,17 +1146,20 @@ export function SupportClaimsWorkspace({
         method: "POST",
         body: { reason },
       });
+      if (!mountedRef.current) return;
       setReopenModalOpen(false);
       setReopenReason("");
       notify({ kind: "ok", text: "Претензия переоткрыта" });
       await Promise.all([
         loadClaims(),
-        loadClaimAndEvidence(targetClaimId, targetOrderId),
+        selectedClaimIdRef.current === targetClaimId
+          ? loadClaimAndEvidence(targetClaimId, targetOrderId)
+          : Promise.resolve(),
       ]);
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setSubmittingReopen(false);
+      if (mountedRef.current) setSubmittingReopen(false);
     }
   }
 
@@ -1073,14 +1177,15 @@ export function SupportClaimsWorkspace({
         method: "POST",
         body: { reason },
       });
+      if (!mountedRef.current) return;
       setHideReviewTarget(null);
       setHideReason("");
       notify({ kind: "ok", text: "Отзыв скрыт" });
       await loadReviews();
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setSubmittingHide(false);
+      if (mountedRef.current) setSubmittingHide(false);
     }
   }
 
@@ -1477,20 +1582,53 @@ export function SupportClaimsWorkspace({
                       placeholder="Введите сообщение для клиента..."
                     />
                     {DRAFT_STATUS_LABELS[draftStatus] ? (
-                      <div className="row row--tight">
-                        <Badge tone={DRAFT_STATUS_TONES[draftStatus]}>
-                          {DRAFT_STATUS_LABELS[draftStatus]}
-                        </Badge>
-                        {draftStatus === "error" ? (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => void getDraftController().retry()}
-                          >
-                            {draftSnap.errorScope === "load"
-                              ? "Повторить загрузку черновика"
-                              : "Повторить сохранение"}
-                          </Button>
+                      <div className="stack stack--tight">
+                        <div className="row row--tight">
+                          <Badge tone={DRAFT_STATUS_TONES[draftStatus]}>
+                            {DRAFT_STATUS_LABELS[draftStatus]}
+                          </Badge>
+                          {draftStatus === "error" ? (
+                            draftSnap.conflictDraft && activeThreadId ? (
+                              <>
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() =>
+                                    void getDraftController().resolveConflictOverwrite(activeThreadId)
+                                  }
+                                >
+                                  Перезаписать моим текстом
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() =>
+                                    getDraftController().resolveConflictAdoptServer(activeThreadId)
+                                  }
+                                >
+                                  Загрузить версию с сервера
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => void getDraftController().retry()}
+                              >
+                                {draftSnap.errorScope === "load"
+                                  ? "Повторить загрузку черновика"
+                                  : "Повторить сохранение"}
+                              </Button>
+                            )
+                          ) : null}
+                        </div>
+                        {draftStatus === "error" && draftSnap.conflictDraft ? (
+                          <div className="alert-banner" role="alert">
+                            <AlertTriangle size={16} aria-hidden="true" />
+                            <span>
+                              Черновик изменён в другой вкладке: «{draftSnap.conflictDraft.body}»
+                            </span>
+                          </div>
                         ) : null}
                       </div>
                     ) : null}

@@ -225,6 +225,13 @@
       "when": 1796217796200,
       "tag": "0031_ledger_balance_trigger_scoped",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1796822560120,
+      "tag": "0032_cute_next_avengers",
+      "breakpoints": true
     }
   ]
 }

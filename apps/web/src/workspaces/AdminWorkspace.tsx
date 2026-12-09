@@ -14,7 +14,8 @@ import {
   UserPlus,
   Users,
 } from "lucide-react";
-import { ApiError, api, dt, money, newKey } from "../api";
+import { api, apiRaw, dt, money, newKey } from "../api";
+import { invalidateAuthSession } from "../lib/session-lifecycle";
 import { ADMIN_AUDIT_ACTION_LABELS, eventLabel, resourceTypeLabel, ROLE_LABELS, formatError, stateLabel } from "../labels";
 import { ModalDialog } from "../components/ModalDialog";
 import { FinanceMoneyPanel } from "./analytics-panels";
@@ -175,18 +176,8 @@ async function fetchMembersPage(options: {
   const params = new URLSearchParams({ limit: String(MEMBERS_PAGE_SIZE) });
   if (options.cursor) params.set("cursor", options.cursor);
   if (options.query?.trim()) params.set("query", options.query.trim());
-  const response = await fetch(`/api/v1/admin/members?${params.toString()}`, {
-    method: "GET",
-    credentials: "include",
-  });
+  const response = await apiRaw(`/admin/members?${params.toString()}`);
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new ApiError(
-      payload?.error?.code ?? payload?.error?.message ?? "REQUEST_FAILED",
-      response.status,
-      payload?.error?.details,
-    );
-  }
   const items = unwrapList<AdminMember>(payload, ["members", "items", "data"]);
   const rawTotal = response.headers.get("X-Total-Count");
   const parsedTotal = rawTotal !== null ? Number(rawTotal) : NaN;
@@ -236,6 +227,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
   const mountedRef = useRef(true);
 
   const loadMembers = useCallback(async (queryText: string): Promise<{ applied: boolean }> => {
+    if (!mountedRef.current) return { applied: false };
     const token = membersGen.beginFresh();
     membersFreshInFlightRef.current = true;
     setMembersRefreshing(true);
@@ -270,6 +262,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
 
   const loadMoreMembers = useCallback(async () => {
     if (
+      !mountedRef.current ||
       !membersNextCursor ||
       membersLoadingMore ||
       membersFreshInFlightRef.current ||
@@ -306,6 +299,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
   const loadAllGen = loadAllGenRef.current;
 
   const loadAll = useCallback(async () => {
+    if (!mountedRef.current) return;
     const token = loadAllGen.beginFresh();
     setLoading(true);
     try {
@@ -316,7 +310,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
         api<unknown>("/admin/audit-events"),
         api<unknown>("/auth/sessions"),
       ]);
-      if (!loadAllGen.isCurrent(token)) return;
+      if (!mountedRef.current || !loadAllGen.isCurrent(token)) return;
 
       const errors: string[] = [];
 
@@ -354,16 +348,17 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
         errors.push(formatError(sessionsRes.reason));
       }
 
-      if (errors.length > 0) {
+      if (errors.length > 0 && mountedRef.current) {
         notify({ kind: "error", text: errors[0] });
       }
     } finally {
-      if (loadAllGen.isCurrent(token)) setLoading(false);
+      if (mountedRef.current && loadAllGen.isCurrent(token)) setLoading(false);
     }
   }, [loadAllGen, notify, loadMembers, appliedMembersSearch]);
 
   const handleMembersSearchSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!mountedRef.current) return;
     const nextQuery = membersSearch.trim();
     if (nextQuery !== appliedMembersSearch) {
       // Changing appliedMembersSearch triggers useEffect -> loadAll() automatically; avoid firing a duplicate request.
@@ -373,7 +368,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
     try {
       await loadMembers(nextQuery);
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     }
   };
 
@@ -418,7 +413,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
 
   const handleMemberModalSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!modal) return;
+    if (!modal || !mountedRef.current) return;
 
     const reason = memberActionReason.trim();
     if (reason.length < 5) {
@@ -427,33 +422,37 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
     }
 
     const userId = getMemberId(modal.member);
+    const activeModal = modal;
     setBusy(true);
     try {
-      if (modal.kind === "grant_role") {
+      if (activeModal.kind === "grant_role") {
         await api(`/admin/members/${encodeURIComponent(userId)}/roles`, {
           method: "POST",
           body: { role: grantRoleValue, reason },
         });
+        if (!mountedRef.current) return;
         notify({
           kind: "ok",
-          text: `Роль «${stateLabel(ROLE_LABELS, grantRoleValue)}» выдана пользователю ${modal.member.phone}`,
+          text: `Роль «${stateLabel(ROLE_LABELS, grantRoleValue)}» выдана пользователю ${activeModal.member.phone}`,
         });
-      } else if (modal.kind === "revoke_role") {
+      } else if (activeModal.kind === "revoke_role") {
         const key = newKey();
         const params = new URLSearchParams({ reason, key });
         await api(
-          `/admin/members/${encodeURIComponent(userId)}/roles/${encodeURIComponent(modal.role)}?${params.toString()}`,
+          `/admin/members/${encodeURIComponent(userId)}/roles/${encodeURIComponent(activeModal.role)}?${params.toString()}`,
           { method: "DELETE", key },
         );
+        if (!mountedRef.current) return;
         notify({
           kind: "ok",
-          text: `Роль «${stateLabel(ROLE_LABELS, modal.role)}» отозвана у пользователя ${modal.member.phone}`,
+          text: `Роль «${stateLabel(ROLE_LABELS, activeModal.role)}» отозвана у пользователя ${activeModal.member.phone}`,
         });
-      } else if (modal.kind === "change_state") {
+      } else if (activeModal.kind === "change_state") {
         await api(`/admin/members/${encodeURIComponent(userId)}/state`, {
           method: "POST",
           body: { state: targetStateValue, reason },
         });
+        if (!mountedRef.current) return;
         notify({
           kind: "ok",
           text: `Статус доступа обновлён: ${stateLabel(MEMBER_STATE_LABELS, targetStateValue)}`,
@@ -463,13 +462,14 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
       closeModal();
       await loadAll();
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleRevokeOwnSession = async (sessionId: string) => {
+    if (!mountedRef.current) return;
     setBusy(true);
     try {
       const targetSession = ownSessions.find((s) => s.id === sessionId);
@@ -479,20 +479,23 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
         body: {},
       });
       if (isCurrentSession) {
+        invalidateAuthSession();
         window.location.reload();
         return;
       }
+      if (!mountedRef.current) return;
       notify({ kind: "ok", text: `Сессия ${sessionId} отозвана` });
       await loadAll();
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleAdminRevokeSession = async (e: FormEvent) => {
     e.preventDefault();
+    if (!mountedRef.current) return;
     const sessionId = adminSessionId.trim();
     const reason = adminSessionReason.trim();
 
@@ -507,18 +510,27 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
 
     setBusy(true);
     try {
+      const isCurrentSession = ownSessions.some(
+        (s) => s.id === sessionId && Boolean(s.current ?? s.isCurrent),
+      );
       await api(`/admin/sessions/${encodeURIComponent(sessionId)}/revoke`, {
         method: "POST",
         body: { reason },
       });
+      if (isCurrentSession) {
+        invalidateAuthSession();
+        window.location.reload();
+        return;
+      }
+      if (!mountedRef.current) return;
       notify({ kind: "ok", text: `Сессия ${sessionId} отозвана администратором` });
       setAdminSessionId("");
       setAdminSessionReason("");
       await loadAll();
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -534,12 +546,14 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
     path: string,
     successText: string,
   ) => {
+    if (!mountedRef.current) return;
     setBusy(true);
     try {
       const result = await api<Record<string, unknown>>(path, {
         method: "POST",
         body: {},
       });
+      if (!mountedRef.current) return;
       const processed = Number(result?.processed ?? result?.expired ?? 0);
       notify({
         kind: "ok",
@@ -547,9 +561,9 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
       });
       await loadAll();
     } catch (err) {
-      notify({ kind: "error", text: formatError(err) });
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 

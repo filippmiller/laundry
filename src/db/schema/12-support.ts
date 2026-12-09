@@ -74,6 +74,7 @@ export const supportMessageDrafts = pgTable("support_message_drafts", {
   threadId: uuid("thread_id").notNull().references(() => supportThreads.id, { onDelete: "cascade" }),
   authorId: uuid("author_id").notNull().references(() => users.id),
   body: text("body").notNull(),
+  version: integer("version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, t => [

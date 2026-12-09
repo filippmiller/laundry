@@ -659,6 +659,10 @@ export const ERROR_LABELS: Record<string, string> = {
   SELF_SUSPENSION: "Нельзя заблокировать собственную учётную запись",
   CLAIM_NOT_DECIDABLE: "По претензии в текущем статусе нельзя вынести решение",
   THREAD_CLOSED: "Обращение уже закрыто",
+  SESSION_ACTOR_MISMATCH: "Сессия изменилась — обновите страницу и войдите заново",
+  ACTOR_SESSION_MISMATCH: "Сессия изменилась — обновите страницу и войдите заново",
+  SESSION_SCOPE_MISSING: "Сессия не активна — войдите в систему заново",
+  DRAFT_VERSION_CONFLICT: "Черновик был изменён в другой вкладке — обновите переписку",
 };
 
 export function formatError(err: unknown): string {

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { api } from "../apps/web/src/api.js";
+import { resetSessionLifecycleForTests, setAuthSession } from "../apps/web/src/lib/session-lifecycle.js";
 import * as offlineQueue from "../apps/web/src/components/evidence-offline-queue.js";
 import {
   EvidenceProtocolError,
@@ -180,6 +181,7 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
 
   it("L11R2-F02: api() throws a network TypeError (not {}) when HTTP 200 response body drops or is truncated", async () => {
     const origFetch = globalThis.fetch;
+    setAuthSession({ actorScope: "org-test:user-test", sessionId: "sess-test-f02" });
     try {
       // Case A: TCP stream drops while reading HTTP 200 response body.
       globalThis.fetch = (async () => ({
@@ -238,6 +240,7 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
       }
     } finally {
       globalThis.fetch = origFetch;
+      resetSessionLifecycleForTests();
     }
   });
 

@@ -1,3 +1,5 @@
+import { subscribeSessionInvalidation } from "../lib/session-lifecycle.js";
+
 export type OwnerUploadEntry = {
   activeBatches: Map<number, { abortController: AbortController; fileCount: number }>;
   lastError: string | null;
@@ -19,6 +21,24 @@ const listeners = new Set<() => void>();
 const inFlightQueuedUploads = new Set<string>();
 const confirmedQueuedUploads = new Set<string>();
 let nextBatchGeneration = 0;
+
+subscribeSessionInvalidation(() => {
+  inFlightQueuedUploads.clear();
+  confirmedQueuedUploads.clear();
+  if (ownerEntries.size === 0) return;
+  for (const entry of ownerEntries.values()) {
+    for (const batch of entry.activeBatches.values()) {
+      try {
+        batch.abortController.abort();
+      } catch {
+        // Ignore already-aborted controllers.
+      }
+    }
+    entry.activeBatches.clear();
+  }
+  ownerEntries.clear();
+  notifyListeners();
+});
 
 function queuedUploadClaimKey(actorKey: string | undefined, rowId: string): string {
   return `${actorKey ?? ""}:${rowId}`;

@@ -213,9 +213,9 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     vi.useRealTimers();
   });
 
-  it("issues DELETE when markSent happens while GET is in flight and GET subsequently fails", async () => {
+  it("skips unconditional DELETE when markSent happens while GET is in flight and GET subsequently fails (Gate B #2)", async () => {
     const calls: Array<{ path: string; method: string; body?: unknown }> = [];
-    const getGate = deferred<{ body: string } | null>();
+    const getGate = deferred<{ body: string; draftVersion?: string } | null>();
     const api: SupportDraftApiFn = async (path, options) => {
       const method = (options?.method ?? "GET").toUpperCase();
       calls.push({ path, method, body: options?.body });
@@ -227,17 +227,18 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     const opening = controller.openThread("t-ret05");
     controller.setBody("Отправленный ответ");
     const sentRev = controller.getSnapshot().revision;
-    controller.markSent("t-ret05", sentRev);
+    controller.markSent("t-ret05", sentRev, null);
 
     // Nothing written while GET is still pending.
     expect(calls.map(c => c.method)).toEqual(["GET"]);
 
-    // GET fails after send was confirmed -> deferred DELETE must execute.
+    // GET fails after send was confirmed with no known draftVersion -> Gate B #2 skips unconditional
+    // DELETE so an unseen cross-tab draft is never destroyed, while clearing the local box cleanly.
     getGate.reject(new Error("502 Bad Gateway"));
     await opening;
     await settle();
 
-    expect(calls.map(c => c.method)).toEqual(["GET", "DELETE"]);
+    expect(calls.map(c => c.method)).toEqual(["GET"]);
     expect(controller.getSnapshot().status).toBe("clean");
     expect(controller.getSnapshot().body).toBe("");
   });
@@ -263,16 +264,17 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     expect(controller.getSnapshot().errorScope).toBe("load");
   });
 
-  it("retries failed DELETE after post-send GET failure and preserves new text typed during DELETE", async () => {
+  it("retries failed versioned DELETE and preserves new text typed during DELETE", async () => {
     const calls: Array<{ path: string; method: string; body?: unknown }> = [];
-    const getGate = deferred<{ body: string } | null>();
     const deleteGate = deferred<null>();
     let failFirstDelete = true;
 
     const api: SupportDraftApiFn = async (path, options) => {
       const method = (options?.method ?? "GET").toUpperCase();
       calls.push({ path, method, body: options?.body });
-      if (method === "GET") return getGate.promise;
+      if (method === "GET") {
+        return { body: "Первое сообщение", draftVersion: "11111111-1111-4111-8111-111111111111:1" };
+      }
       if (method === "DELETE") {
         if (failFirstDelete) {
           failFirstDelete = false;
@@ -284,12 +286,8 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     };
     const controller = createSupportDraftController({ api });
 
-    const opening = controller.openThread("t-retry-del");
-    controller.setBody("Первое сообщение");
+    await controller.openThread("t-retry-del");
     controller.markSent("t-retry-del", controller.getSnapshot().revision);
-
-    getGate.reject(new Error("GET failed"));
-    await opening;
     await settle();
 
     expect(calls.map(c => c.method)).toEqual(["GET", "DELETE"]);
@@ -304,7 +302,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     await settle();
 
     expect(calls.map(c => c.method)).toEqual(["GET", "DELETE", "DELETE", "PUT"]);
-    expect(calls[3].body).toEqual({ body: "Новый текст после отправки" });
+    expect(calls[3].body).toEqual({ body: "Новый текст после отправки", expectedVersion: null });
     expect(controller.getSnapshot().body).toBe("Новый текст после отправки");
     expect(controller.getSnapshot().status).toBe("saved");
   });
@@ -317,7 +315,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
       calls.push({ path, method });
       if (method === "GET") {
         getCount += 1;
-        if (getCount === 1) return { body: "Старый черновик" };
+        if (getCount === 1) return { body: "Старый черновик", draftVersion: "11111111-1111-4111-8111-111111111111:1" };
         throw new Error("Transient GET failure");
       }
       return null;
@@ -356,13 +354,13 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     await settle();
 
     expect(calls.map(c => c.method)).toEqual(["GET", "PUT"]);
-    expect(calls[1].body).toEqual({ body: "Новый ответ до падения GET" });
+    expect(calls[1].body).toEqual({ body: "Новый ответ до падения GET", expectedVersion: null });
     expect(controller.getSnapshot().status).toBe("saved");
   });
 
   it("LND-W9-R2-01: late GET from refresh after DELETE never restores sent text or saved badge", async () => {
-    const get1 = deferred<{ body: string } | null>();
-    const get2 = deferred<{ body: string } | null>();
+    const get1 = deferred<{ body: string; draftVersion?: string } | null>();
+    const get2 = deferred<{ body: string; draftVersion?: string } | null>();
     const delGate = deferred<null>();
     let getCount = 0;
     const calls: Array<{ path: string; method: string; body?: unknown }> = [];
@@ -379,7 +377,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     const controller = createSupportDraftController({ api });
 
     const open1 = controller.openThread("t-r2-01");
-    get1.resolve({ body: "already sent reply" });
+    get1.resolve({ body: "already sent reply", draftVersion: "11111111-1111-4111-8111-111111111111:1" });
     await open1;
     expect(controller.getSnapshot().body).toBe("already sent reply");
 
@@ -392,7 +390,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     await settle();
 
     // Stale GET2 (which read pre-delete state) arrives after DELETE completed.
-    get2.resolve({ body: "already sent reply" });
+    get2.resolve({ body: "already sent reply", draftVersion: "11111111-1111-4111-8111-111111111111:1" });
     await open2;
     await settle();
 
@@ -431,8 +429,8 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
   });
 
   it("LND-W9-R2-01: overlapping GET after failed DELETE preserves save error and never replays DELETE", async () => {
-    const get1 = deferred<{ body: string } | null>();
-    const get2 = deferred<{ body: string } | null>();
+    const get1 = deferred<{ body: string; draftVersion?: string } | null>();
+    const get2 = deferred<{ body: string; draftVersion?: string } | null>();
     const del1 = deferred<null>();
     let getCount = 0;
     const calls: string[] = [];
@@ -449,7 +447,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     const controller = createSupportDraftController({ api });
 
     const p1 = controller.openThread("t-failed-del");
-    get1.resolve({ body: "Old draft" });
+    get1.resolve({ body: "Old draft", draftVersion: "11111111-1111-4111-8111-111111111111:1" });
     await p1;
 
     controller.markSent("t-failed-del", controller.getSnapshot().revision);
@@ -460,7 +458,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     expect(controller.getSnapshot().status).toBe("error");
     expect(controller.getSnapshot().errorScope).toBe("save");
 
-    get2.resolve({ body: "Old draft" });
+    get2.resolve({ body: "Old draft", draftVersion: "11111111-1111-4111-8111-111111111111:1" });
     await p2;
     await settle();
 
@@ -470,8 +468,8 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     expect(controller.getSnapshot().errorScope).toBe("save");
   });
 
-  it("LND-W9-R2-02: send -> type -> clear -> failed GET still executes pending DELETE", async () => {
-    const getGate = deferred<{ body: string } | null>();
+  it("LND-W9-R2-02: send -> type -> clear -> failed GET skips unconditional DELETE (Gate B #2)", async () => {
+    const getGate = deferred<{ body: string; draftVersion?: string } | null>();
     const calls: Array<{ method: string; body?: unknown }> = [];
     const api: SupportDraftApiFn = async (_path, options) => {
       const method = (options?.method ?? "GET").toUpperCase();
@@ -484,7 +482,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     const opening = controller.openThread("t-r2-02");
     controller.setBody("already sent reply");
     const sentRev = controller.getSnapshot().revision;
-    controller.markSent("t-r2-02", sentRev);
+    controller.markSent("t-r2-02", sentRev, null);
 
     // Operator types a temporary next reply and clears it before initial GET fails.
     controller.setBody("temporary next reply");
@@ -494,13 +492,14 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     await opening;
     await settle();
 
-    expect(calls.map(c => c.method)).toEqual(["GET", "DELETE"]);
+    // Gate B #2: unknown draft version after failed GET must NOT issue unconditional DELETE.
+    expect(calls.map(c => c.method)).toEqual(["GET"]);
     expect(controller.getSnapshot().body).toBe("");
     expect(controller.getSnapshot().status).toBe("clean");
   });
 
-  it("LND-W9-R2-02: submit -> clear before markSent -> failed GET still executes pending DELETE", async () => {
-    const getGate = deferred<{ body: string } | null>();
+  it("LND-W9-R2-02: submit -> clear before markSent -> failed GET skips unconditional DELETE (Gate B #2)", async () => {
+    const getGate = deferred<{ body: string; draftVersion?: string } | null>();
     const calls: string[] = [];
     const api: SupportDraftApiFn = async (_path, options) => {
       const method = (options?.method ?? "GET").toUpperCase();
@@ -513,15 +512,15 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     const opening = controller.openThread("t-r2-02-preclear");
     controller.setBody("sent while get pending");
     const sentRev = controller.getSnapshot().revision;
-    // Operator clears the box before POST returns and calls markSent(sentRev).
+    // Operator clears the box before POST returns and calls markSent(sentRev, null).
     controller.setBody("");
-    controller.markSent("t-r2-02-preclear", sentRev);
+    controller.markSent("t-r2-02-preclear", sentRev, null);
 
     getGate.reject(new Error("502 Bad Gateway"));
     await opening;
     await settle();
 
-    expect(calls).toEqual(["GET", "DELETE"]);
+    expect(calls).toEqual(["GET"]);
     expect(controller.getSnapshot().status).toBe("clean");
   });
 
@@ -534,7 +533,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
       calls.push(method);
       if (method === "GET") {
         getCount += 1;
-        if (getCount === 1) return { body: "first draft" };
+        if (getCount === 1) return { body: "first draft", draftVersion: "11111111-1111-4111-8111-111111111111:1" };
         throw new Error("502 Bad Gateway");
       }
       if (method === "DELETE") return delGate.promise;
@@ -632,18 +631,21 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
     }
   });
 
-  it("LND-W9-R3-01: ambiguous prior PUT keeps cleanup armed even if a stale empty GET settles", async () => {
-    const get2 = deferred<{ body: string } | null>();
+  it("LND-W9-R3-01: ambiguous prior PUT reconciles via one GET and deletes when body matches even after a stale empty GET settles", async () => {
+    const get2 = deferred<{ body: string; draftVersion?: string } | null>();
     let getCount = 0;
     let serverDraft: string | null = null;
     const calls: string[] = [];
-    const api: SupportDraftApiFn = async (_path, options) => {
+    const api: SupportDraftApiFn = async (path, options) => {
       const method = (options?.method ?? "GET").toUpperCase();
       calls.push(method);
       if (method === "GET") {
         getCount += 1;
         if (getCount === 1) return null;
-        return get2.promise;
+        if (getCount === 2) return get2.promise;
+        return serverDraft
+          ? { body: serverDraft, draftVersion: "11111111-1111-4111-8111-111111111111:1" }
+          : null;
       }
       if (method === "PUT") {
         // Server actually stored it, but network response timed out (ambiguous PUT).
@@ -651,8 +653,10 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
         throw new Error("Network timeout");
       }
       if (method === "DELETE") {
+        const url = new URL(path, "http://localhost");
+        expect(url.searchParams.get("expectedVersion")).toBe("11111111-1111-4111-8111-111111111111:1");
         serverDraft = null;
-        return null;
+        return { deleted: true };
       }
       return null;
     };
@@ -665,12 +669,12 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
 
     // Reopen starts GET2 (captured empty before PUT landed), meanwhile operator sends.
     const open2 = controller.openThread("t-r3-01-ambig");
-    controller.markSent("t-r3-01-ambig", controller.getSnapshot().revision);
+    controller.markSent("t-r3-01-ambig", controller.getSnapshot().revision, null);
     get2.resolve(null);
     await open2;
     await settle();
-    expect(calls).toEqual(["GET", "PUT", "GET", "DELETE"]);
-    expect(serverDraft).toBeNull();
+    expect(calls).toEqual(["GET", "PUT", "GET", "GET"]);
+    expect(serverDraft).toBe("sent");
     expect(controller.getSnapshot().status).toBe("clean");
   });
 
@@ -1056,7 +1060,7 @@ describe("LND-W9-RET-05: support draft cleanup runs when GET fails after markSen
       const method = (options?.method ?? "GET").toUpperCase();
       if (method === "GET") {
         getCount += 1;
-        if (getCount === 1) return { body: "OLD DRAFT" };
+        if (getCount === 1) return { body: "OLD DRAFT", draftVersion: "11111111-1111-4111-8111-111111111111:1" };
         if (getCount === 2) throw new Error("502 Bad Gateway");
         return serverDraft === null ? null : { body: serverDraft };
       }

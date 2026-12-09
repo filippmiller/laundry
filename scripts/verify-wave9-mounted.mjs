@@ -157,11 +157,13 @@ async function runSupportSuite(browser, tempDir) {
   await mkdir(outDir, { recursive: true });
   const entry = `
 import { createRoot } from "react-dom/client";
+import { setAuthSession } from ${JSON.stringify(resolve(REPO_ROOT, "apps/web/src/lib/session-lifecycle.ts"))};
 import { SupportClaimsWorkspace } from ${JSON.stringify(resolve(REPO_ROOT, "apps/web/src/workspaces/SupportClaimsWorkspace.tsx"))};
 import ${JSON.stringify(resolve(REPO_ROOT, "apps/web/src/styles.css"))};
+setAuthSession({ actorScope: "org-audit:support-1", sessionId: "sess-audit-1" });
 window.__notices = [];
 const notify = x => window.__notices.push(x);
-createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notify={notify} roles={["support_operator"]} />);
+createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notify={notify} roles={["support_operator"]} actorScope="org-audit:support-1" />);
 `;
   await build({
     stdin: { contents: entry, resolveDir: REPO_ROOT, loader: "tsx" },
@@ -218,14 +220,36 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
                 refreshGetReady.resolve({ route, snapshot: serverDraft });
                 return;
               }
-              return respond(route, serverDraft === null ? null : { body: serverDraft });
+              return respond(
+                route,
+                serverDraft === null
+                  ? null
+                  : {
+                      threadId: "thread-A",
+                      body: serverDraft,
+                      version: 1,
+                      draftVersion: "11111111-1111-4111-8111-111111111111:1",
+                      updatedAt: "2026-11-27T12:00:00Z",
+                    },
+              );
             }
             writes.push({ method, body: request.postDataJSON()?.body ?? null });
             if (method === "DELETE") {
+              const expectedVer = new URL(request.url()).searchParams.get("expectedVersion");
+              assert.equal(expectedVer, "11111111-1111-4111-8111-111111111111:1");
               deleteReady.resolve(route);
               return;
             }
-            if (method === "PUT") serverDraft = request.postDataJSON().body;
+            if (method === "PUT") {
+              serverDraft = request.postDataJSON().body;
+              return respond(route, {
+                threadId: "thread-A",
+                body: serverDraft,
+                version: 2,
+                draftVersion: "11111111-1111-4111-8111-111111111111:2",
+                updatedAt: "2026-11-27T12:00:01Z",
+              });
+            }
             return respond(route, null);
           }
           return respond(route, { items: [], totalCount: 0, hasMore: false, nextCursor: null });
@@ -252,11 +276,27 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
         const deletedRes = page.waitForResponse(
           r => r.request().method() === "DELETE" && r.url().includes("/draft"),
         );
-        await respond(delRoute, null);
+        await respond(delRoute, {
+          threadId: "thread-A",
+          deleted: true,
+          conflict: false,
+          currentDraftVersion: null,
+        });
         await deletedRes;
 
         await page.waitForTimeout(50);
-        await respond(lateGet.route, { body: lateGet.snapshot });
+        await respond(
+          lateGet.route,
+          lateGet.snapshot === null
+            ? null
+            : {
+                threadId: "thread-A",
+                body: lateGet.snapshot,
+                version: 1,
+                draftVersion: "11111111-1111-4111-8111-111111111111:1",
+                updatedAt: "2026-11-27T12:00:00Z",
+              },
+        );
         await page.waitForTimeout(300);
 
         const textareaVal = await box.inputValue();
@@ -273,7 +313,7 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
       }
     });
 
-    await runCheck("W9-R2-02-MOUNTED", "type + send + clear during pending initial GET executes DELETE after 502", async () => {
+    await runCheck("W9-R2-02-MOUNTED", "type + send + clear during pending initial GET skips unconditional DELETE after 502 (Gate B #2)", async () => {
       const context = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
       const page = await context.newPage();
       const pageErrors = [];
@@ -282,6 +322,8 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
       const firstGetReady = defer();
       const listRefreshReady = defer();
       let serverDraft = "already sent reply";
+      let serverVersion = 1;
+      const draftId = "11111111-1111-4111-8111-111111111111";
       let gets = 0;
       let lists = 0;
       let sent = 0;
@@ -314,11 +356,59 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
                 firstGetReady.resolve(route);
                 return;
               }
-              return respond(route, serverDraft === null ? null : { body: serverDraft });
+              return respond(
+                route,
+                serverDraft === null
+                  ? null
+                  : {
+                      threadId: "thread-A",
+                      body: serverDraft,
+                      version: serverVersion,
+                      draftVersion: `${draftId}:${serverVersion}`,
+                      updatedAt: "2026-11-27T12:00:00Z",
+                    },
+              );
             }
             writes.push({ method, body: request.postDataJSON()?.body ?? null });
-            if (method === "DELETE") serverDraft = null;
-            if (method === "PUT") serverDraft = request.postDataJSON().body;
+            if (method === "DELETE") {
+              serverDraft = null;
+              return respond(route, { threadId: "thread-A", deleted: true, conflict: false, currentDraftVersion: null });
+            }
+            if (method === "PUT") {
+              const payload = request.postDataJSON();
+              const currentToken = serverDraft === null ? null : `${draftId}:${serverVersion}`;
+              if ((payload.expectedVersion ?? null) !== currentToken) {
+                return respond(
+                  route,
+                  {
+                    error: {
+                      code: "DRAFT_VERSION_CONFLICT",
+                      details: {
+                        currentDraft: currentToken
+                          ? {
+                              threadId: "thread-A",
+                              body: serverDraft,
+                              version: serverVersion,
+                              draftVersion: currentToken,
+                              updatedAt: "2026-11-27T12:00:00Z",
+                            }
+                          : null,
+                      },
+                    },
+                  },
+                  409,
+                );
+              }
+              serverDraft = payload.body;
+              serverVersion += 1;
+              return respond(route, {
+                threadId: "thread-A",
+                body: serverDraft,
+                version: serverVersion,
+                draftVersion: `${draftId}:${serverVersion}`,
+                updatedAt: "2026-11-27T12:00:01Z",
+              });
+            }
             return respond(route, null);
           }
           return respond(route, { items: [], totalCount: 0, hasMore: false, nextCursor: null });
@@ -342,16 +432,15 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
         await box.fill("");
 
         await respond(initialGetRoute, { error: { code: "TEST_DELAYED_GET_FAILURE" } }, 502);
-        await until(() => writes.some(w => w.method === "DELETE"), "DELETE draft executed after initial 502");
-        await page.waitForTimeout(300);
+        await page.waitForTimeout(1000);
 
         const textareaVal = await box.inputValue();
-        assert.ok(writes.some(w => w.method === "DELETE"));
-        assert.equal(serverDraft, null);
+        assert.equal(writes.some(w => w.method === "DELETE"), false);
+        assert.equal(serverDraft, "already sent reply");
         assert.equal(textareaVal, "");
         assert.equal(sent, 1);
         assert.deepEqual(pageErrors, []);
-        return `DELETE executed after initial 502; writes=${JSON.stringify(writes)}, serverDraft=null, textarea=""`;
+        return `No unconditional DELETE after initial 502; writes=${JSON.stringify(writes)}, serverDraft preserved, textarea=""`;
       } finally {
         await context.close();
       }
@@ -368,6 +457,8 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
         const firstGet = defer();
         const postActionRefresh = defer();
         let serverDraft = null;
+        let serverVersion = 0;
+        const draftId = "22222222-2222-4222-8222-222222222222";
         let aGets = 0;
         let aLists = 0;
         let aDeletes = 0;
@@ -393,16 +484,93 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
               if (pathname === "/api/v1/support/threads/thread-A/close") { thread.state = "closed"; serverDraft = null; return respond(route, { state: "closed" }); }
               if (pathname === "/api/v1/support/threads/thread-A/reopen") { thread.state = "open"; return respond(route, { state: "open" }); }
               if (pathname === "/api/v1/support/threads/thread-A/draft") {
+                const currentToken = serverDraft === null ? null : `${draftId}:${serverVersion}`;
                 if (method === "GET") {
                   if (tab === "A") {
                     aGets += 1;
                     if (aGets === 1) { firstGet.resolve(route); return; }
                     if (aGets > 1) return respond(route, { error: { code: "AUDIT_502" } }, 502);
                   }
-                  return respond(route, serverDraft === null ? null : { body: serverDraft });
+                  return respond(
+                    route,
+                    serverDraft === null
+                      ? null
+                      : {
+                          threadId: "thread-A",
+                          body: serverDraft,
+                          version: serverVersion,
+                          draftVersion: currentToken,
+                          updatedAt: "2026-11-28T00:00:00Z",
+                        },
+                  );
                 }
-                if (method === "PUT") { serverDraft = body.body; return respond(route, null); }
-                if (method === "DELETE") { if (tab === "A") aDeletes += 1; serverDraft = null; return respond(route, null); }
+                if (method === "PUT") {
+                  if ((body.expectedVersion ?? null) !== currentToken) {
+                    return respond(
+                      route,
+                      {
+                        error: {
+                          code: "DRAFT_VERSION_CONFLICT",
+                          details: {
+                            currentDraft: currentToken
+                              ? {
+                                  threadId: "thread-A",
+                                  body: serverDraft,
+                                  version: serverVersion,
+                                  draftVersion: currentToken,
+                                  updatedAt: "2026-11-28T00:00:00Z",
+                                }
+                              : null,
+                          },
+                        },
+                      },
+                      409,
+                    );
+                  }
+                  serverDraft = body.body;
+                  serverVersion += 1;
+                  return respond(route, {
+                    threadId: "thread-A",
+                    body: serverDraft,
+                    version: serverVersion,
+                    draftVersion: `${draftId}:${serverVersion}`,
+                    updatedAt: "2026-11-28T00:00:01Z",
+                  });
+                }
+                if (method === "DELETE") {
+                  if (tab === "A") aDeletes += 1;
+                  const urlObj = new URL(req.url());
+                  const expectedVer = urlObj.searchParams.get("expectedVersion");
+                  const forceDiscard = urlObj.searchParams.get("forceDiscard") === "true";
+                  if (!forceDiscard && expectedVer && currentToken && expectedVer !== currentToken) {
+                    return respond(
+                      route,
+                      {
+                        error: {
+                          code: "DRAFT_VERSION_CONFLICT",
+                          details: {
+                            currentDraftVersion: currentToken,
+                            currentDraft: {
+                              threadId: "thread-A",
+                              body: serverDraft,
+                              version: serverVersion,
+                              draftVersion: currentToken,
+                              updatedAt: "2026-11-28T00:00:00Z",
+                            },
+                          },
+                        },
+                      },
+                      409,
+                    );
+                  }
+                  serverDraft = null;
+                  return respond(route, {
+                    threadId: "thread-A",
+                    deleted: Boolean(currentToken),
+                    conflict: false,
+                    currentDraftVersion: null,
+                  });
+                }
               }
               return respond(route, { items: [], totalCount: 0, hasMore: false, nextCursor: null });
             });
@@ -465,6 +633,8 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
           for (const p of [a, b]) p.on("pageerror", e => pageErrors.push(e.message));
           const thread = { id: "thread-A", subject: "Audit test thread A", state: "open", createdAt: "2026-11-28T00:00:00Z" };
           let serverDraft = "OLD SERVER DRAFT";
+          let serverVersion = 1;
+          const draftId = "33333333-3333-4333-8333-333333333333";
           let aGets = 0;
           let aDeletes = 0;
           let aPuts = 0;
@@ -480,18 +650,92 @@ createRoot(document.getElementById("root")).render(<SupportClaimsWorkspace notif
                 if (pathname === "/api/v1/support/threads") return respond(route, { items: [thread], totalCount: 1, nextCursor: null, hasMore: false });
                 if (pathname === "/api/v1/support/threads/thread-A") return respond(route, { thread, messages: [], hasEarlier: false, totalMessages: 0 });
                 if (pathname === "/api/v1/support/threads/thread-A/draft") {
+                  const currentToken = serverDraft === null ? null : `${draftId}:${serverVersion}`;
                   if (method === "GET") {
                     if (tab === "A") {
                       aGets += 1;
                       if (aGets === 2 || (!retryLoad && aGets > 2)) return respond(route, { error: { code: "GET_502" } }, 502);
                     }
-                    return respond(route, serverDraft === null ? null : { body: serverDraft });
+                    return respond(
+                      route,
+                      serverDraft === null
+                        ? null
+                        : {
+                            threadId: "thread-A",
+                            body: serverDraft,
+                            version: serverVersion,
+                            draftVersion: currentToken,
+                            updatedAt: "2026-11-28T00:00:00Z",
+                          },
+                    );
                   }
-                  if (method === "PUT") { if (tab === "A") aPuts += 1; serverDraft = body.body; return respond(route, null); }
+                  if (method === "PUT") {
+                    if (tab === "A") aPuts += 1;
+                    if ((body.expectedVersion ?? null) !== currentToken) {
+                      return respond(
+                        route,
+                        {
+                          error: {
+                            code: "DRAFT_VERSION_CONFLICT",
+                            details: {
+                              currentDraft: currentToken
+                                ? {
+                                    threadId: "thread-A",
+                                    body: serverDraft,
+                                    version: serverVersion,
+                                    draftVersion: currentToken,
+                                    updatedAt: "2026-11-28T00:00:00Z",
+                                  }
+                                : null,
+                            },
+                          },
+                        },
+                        409,
+                      );
+                    }
+                    serverDraft = body.body;
+                    serverVersion += 1;
+                    return respond(route, {
+                      threadId: "thread-A",
+                      body: serverDraft,
+                      version: serverVersion,
+                      draftVersion: `${draftId}:${serverVersion}`,
+                      updatedAt: "2026-11-28T00:00:01Z",
+                    });
+                  }
                   if (method === "DELETE") {
                     if (tab === "A" && ++aDeletes === 1) return respond(route, { error: { code: "DELETE_500" } }, 500);
+                    const urlObj = new URL(req.url());
+                    const expectedVer = urlObj.searchParams.get("expectedVersion");
+                    const forceDiscard = urlObj.searchParams.get("forceDiscard") === "true";
+                    if (!forceDiscard && expectedVer && currentToken && expectedVer !== currentToken) {
+                      return respond(
+                        route,
+                        {
+                          error: {
+                            code: "DRAFT_VERSION_CONFLICT",
+                            details: {
+                              currentDraftVersion: currentToken,
+                              currentDraft: {
+                                threadId: "thread-A",
+                                body: serverDraft,
+                                version: serverVersion,
+                                draftVersion: currentToken,
+                                updatedAt: "2026-11-28T00:00:00Z",
+                              },
+                            },
+                          },
+                        },
+                        409,
+                      );
+                    }
                     serverDraft = null;
-                    return respond(route, null);
+                    return respond(route, {
+                      threadId: "thread-A",
+                      deleted: Boolean(currentToken),
+                      conflict: false,
+                      currentDraftVersion: null,
+                    });
                   }
                 }
                 return respond(route, { items: [], totalCount: 0, hasMore: false, nextCursor: null });
@@ -839,8 +1083,10 @@ async function buildFinanceBundle(tempDir) {
   const entryPath = join(outDir, "entry.tsx");
   const entry = `
 import { createRoot } from "react-dom/client";
+import { setAuthSession } from ${JSON.stringify(resolve(REPO_ROOT, "apps/web/src/lib/session-lifecycle.ts"))};
 import { FinanceWorkspace } from ${JSON.stringify(resolve(REPO_ROOT, "apps/web/src/workspaces/FinanceWorkspace.tsx"))};
 import ${JSON.stringify(resolve(REPO_ROOT, "apps/web/src/styles.css"))};
+setAuthSession({ actorScope: "org-audit:finance-1", sessionId: "sess-audit-fin-1" });
 window.__financeNotifications = [];
 const notify = value => window.__financeNotifications.push(value);
 createRoot(document.getElementById("root")).render(<FinanceWorkspace demo={null} notify={notify} roles={["platform_finance"]} />);

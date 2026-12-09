@@ -4,10 +4,18 @@ import { api } from "./api";
 import {
   PENDING_LOGOUT_KEY,
   bootstrapSessionWithPendingLogout,
+  getPendingLogoutIdentity,
   hasPendingLogout,
   performServerLogout,
   setPendingLogoutStorage,
+  type PendingLogoutIdentity,
 } from "./auth-logout";
+import {
+  getSessionGeneration,
+  invalidateAuthSession,
+  setAuthSession,
+  subscribeSessionInvalidation,
+} from "./lib/session-lifecycle";
 import "./styles.css";
 import { DemoConfig, Me, Notice } from "./types";
 import {
@@ -42,9 +50,18 @@ function actorKeyFor(actor: Me | null | undefined): string | undefined {
   return actor ? `${actor.organizationId}:${actor.userId}` : undefined;
 }
 
+function actorScopeForMe(nextMe: Me | null | undefined): string | null {
+  return nextMe && nextMe.organizationId && nextMe.userId
+    ? `${nextMe.organizationId}:${nextMe.userId}`
+    : null;
+}
+
 function App() {
   const [demo, setDemo] = useState<DemoConfig | null>(null);
   const [me, setMe] = useState<Me | null>(null);
+  const meRef = useRef<Me | null>(null);
+  meRef.current = me;
+  const leavingIdentityRef = useRef<PendingLogoutIdentity | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceKey | null>(null);
   // The scroll position belongs to the workspace and lives in `history.state` as well as in a ref
@@ -137,11 +154,16 @@ function App() {
     previewUnlocked: false,
   });
 
-  async function attemptServerLogout(): Promise<boolean> {
+  async function attemptServerLogout(identity: PendingLogoutIdentity): Promise<boolean> {
     setLogoutRetrying(true);
     try {
-      const res = await performServerLogout({ request: api });
+      const res = await performServerLogout({
+        request: api,
+        actorScope: identity.actorScope,
+        sessionId: identity.sessionId,
+      });
       if (res.completed) {
+        leavingIdentityRef.current = null;
         setPendingLogout(false);
         setLogoutError(null);
         return true;
@@ -160,6 +182,7 @@ function App() {
 
   useEffect(() => {
     let cancelled = false;
+    const bootstrapController = new AbortController();
     // The demo seed is idempotent, but calling it on every page load wrote to the database on
     // every visit of the public preview. It is now asked for once, and a failure is reported
     // instead of silently swallowing the error and hiding the demo tab.
@@ -194,8 +217,17 @@ function App() {
       });
 
     async function bootstrapSession() {
-      const result = await bootstrapSessionWithPendingLogout<Me>({ request: api });
+      const bootGen = getSessionGeneration();
+      const result = await bootstrapSessionWithPendingLogout<Me>({
+        request: api,
+        signal: bootstrapController.signal,
+      });
       if (cancelled) return;
+      if (getSessionGeneration() !== bootGen) {
+        bootingRef.current = false;
+        setBooting(false);
+        return;
+      }
       setPendingLogout(result.pendingLogout);
       setLogoutError(result.logoutError);
       if (result.pendingLogout && result.logoutError) {
@@ -204,8 +236,17 @@ function App() {
           text: "Выход не завершён: сервер недоступен. Повторите выход.",
         });
       }
-      setActiveEvidenceActorKey(actorKeyFor(result.me));
-      if (result.me) setMe(result.me);
+      const nextScope = actorScopeForMe(result.me);
+      if (result.me && nextScope) {
+        setAuthSession({ actorScope: nextScope, sessionId: result.me.sessionId ?? null });
+        setActiveEvidenceActorKey(nextScope);
+        meRef.current = result.me;
+        setMe(result.me);
+      } else {
+        setAuthSession(null);
+        setActiveEvidenceActorKey(undefined);
+        meRef.current = null;
+      }
       bootingRef.current = false;
       setBooting(false);
     }
@@ -213,8 +254,30 @@ function App() {
     void bootstrapSession();
     return () => {
       cancelled = true;
+      bootstrapController.abort();
     };
   }, []);
+
+  useEffect(() => {
+    return subscribeSessionInvalidation((_gen, nextActorScope, source) => {
+      if (source !== "remote" || nextActorScope !== null) return;
+      abortActiveEvidenceUploads();
+      setActiveEvidenceActorKey(undefined);
+      resetEvidenceUploadStore();
+      leavingIdentityRef.current = null;
+      setPendingLogout(false);
+      setLogoutError(null);
+      if (!meRef.current) return;
+      meRef.current = null;
+      setMe(null);
+      activateWorkspace(null);
+      scrollOffsetsRef.current = {};
+      setNotice({
+        kind: "error",
+        text: "Сессия изменилась в другой вкладке — войдите заново.",
+      });
+    });
+  }, [activateWorkspace]);
 
   // Open the workspace from URL hash if allowed for this session, otherwise fall back to the first allowed workspace.
   const available = useMemo(() => workspacesForRoles(me?.roles ?? []), [me?.roles]);
@@ -776,9 +839,14 @@ function App() {
       resetEvidenceUploadStore();
     }
     setActiveEvidenceActorKey(nextActorKey);
+    leavingIdentityRef.current = null;
     setPendingLogoutStorage(false);
     setPendingLogout(false);
     setLogoutError(null);
+    if (nextActorKey) {
+      setAuthSession({ actorScope: nextActorKey, sessionId: nextMe.sessionId ?? null });
+    }
+    meRef.current = nextMe;
     if (roleHint) {
       const options = workspacesForRoles(nextMe.roles);
       const preferred = options.find(ws => ws.roles.includes(roleHint));
@@ -796,12 +864,26 @@ function App() {
   }
 
   async function logout() {
+    const activeMe = meRef.current ?? me;
+    const leavingScope = actorScopeForMe(activeMe);
+    const leavingIdentity: PendingLogoutIdentity | null = leavingScope
+      ? { actorScope: leavingScope, sessionId: activeMe?.sessionId ?? null }
+      : null;
+    leavingIdentityRef.current = leavingIdentity;
     abortActiveEvidenceUploads();
     setActiveEvidenceActorKey(undefined);
     resetEvidenceUploadStore();
-    setPendingLogoutStorage(true);
-    setPendingLogout(true);
+    if (leavingIdentity) {
+      invalidateAuthSession(leavingIdentity);
+      setPendingLogoutStorage(true, undefined, leavingIdentity.actorScope, leavingIdentity.sessionId);
+      setPendingLogout(true);
+    } else {
+      invalidateAuthSession();
+      setPendingLogoutStorage(false);
+      setPendingLogout(false);
+    }
     setLogoutError(null);
+    meRef.current = null;
     setMe(null);
     activateWorkspace(null);
     // Clear in-memory offsets AFTER activateWorkspace(null) so it cannot save the leaving
@@ -809,12 +891,21 @@ function App() {
     scrollOffsetsRef.current = {};
     setNotice(null);
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
-    await attemptServerLogout();
+    if (leavingIdentity) {
+      await attemptServerLogout(leavingIdentity);
+    }
   }
 
   async function retryLogout() {
-    const cleared = await attemptServerLogout();
+    const targetIdentity = leavingIdentityRef.current ?? getPendingLogoutIdentity();
+    if (!targetIdentity) {
+      setPendingLogout(false);
+      setLogoutError(null);
+      return;
+    }
+    const cleared = await attemptServerLogout(targetIdentity);
     if (cleared) {
+      leavingIdentityRef.current = null;
       setNotice({ kind: "ok", text: "Выход завершён" });
     }
   }

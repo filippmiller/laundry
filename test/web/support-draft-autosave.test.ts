@@ -113,7 +113,7 @@ describe("LND-R4-01: reply draft autosave of the support workspace", () => {
 
     const puts = calls.filter(call => call.method === "PUT");
     expect(puts).toHaveLength(putsBefore + 1);
-    expect(puts[putsBefore].body).toEqual({ body: "Привет, клиент" });
+    expect(puts[putsBefore].body).toEqual({ body: "Привет, клиент", expectedVersion: null });
     expect(controller.getSnapshot().status).toBe("saved");
     expect(controller.getSnapshot().savedBody).toBe("Привет, клиент");
   });
@@ -223,7 +223,7 @@ describe("LND-R4-01: reply draft autosave of the support workspace", () => {
 
     const puts = calls.filter(call => call.method === "PUT");
     expect(puts).toHaveLength(1);
-    expect(puts[0].body).toEqual({ body: "Мой ответ" });
+    expect(puts[0].body).toEqual({ body: "Мой ответ", expectedVersion: null });
     expect(controller.getSnapshot().status).toBe("saved");
   });
 });
@@ -239,20 +239,35 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
 }
 
+function makeConflictError(
+  code: string,
+  details: Record<string, unknown>,
+): Error & { status: number; code: string; details: Record<string, unknown> } {
+  const err = new Error(code) as Error & {
+    status: number;
+    code: string;
+    details: Record<string, unknown>;
+  };
+  err.status = 409;
+  err.code = code;
+  err.details = details;
+  return err;
+}
+
 /**
- * A fake server for the draft endpoint.
- *
- * The stored draft is the only state that matters here: the tests check what the server holds
- * after the controller is done. The PUT waits for `release()` so that a write can be caught in
- * flight — that is the window in which the cleared box and the sent answer used to be lost.
+ * A fake server for the draft endpoint with CAS `draftVersion`, `PUT expectedVersion`,
+ * and `DELETE ?expectedVersion=` / `?forceDiscard=true` enforcement.
  */
 function draftServer() {
   const calls: Call[] = [];
-  const stored = new Map<string, { body: string }>();
+  const stored = new Map<
+    string,
+    { threadId: string; body: string; version: number; draftVersion: string; updatedAt: string }
+  >();
+  let nextSeq = 0;
   const gate = deferred<null>();
   let gated = true;
-  // The draft of every thread is a record of its own, exactly like on the server.
-  const threadOf = (path: string) => path.split("/")[3] ?? "";
+  const threadOf = (path: string) => path.split("?")[0].split("/")[3] ?? "";
   const api: SupportDraftApiFn = async (path, options) => {
     const method = (options?.method ?? "GET").toUpperCase();
     calls.push({ path, method, body: options?.body });
@@ -260,18 +275,67 @@ function draftServer() {
     if (method === "GET") return stored.get(threadId) ?? null;
     if (method === "PUT") {
       if (gated) await gate.promise;
-      stored.set(threadId, { body: String((options?.body as { body: string }).body) });
-      return null;
+      const payload = options?.body as { body: string; expectedVersion?: string | null };
+      const existing = stored.get(threadId) ?? null;
+      const expectedVersion = payload.expectedVersion ?? null;
+      if ((existing?.draftVersion ?? null) !== expectedVersion) {
+        throw makeConflictError("DRAFT_VERSION_CONFLICT", { currentDraft: existing });
+      }
+      const version = existing ? existing.version + 1 : 1;
+      const draftId = existing
+        ? existing.draftVersion.split(":")[0]
+        : `00000000-0000-4000-8000-${String(++nextSeq).padStart(12, "0")}`;
+      const next = {
+        threadId,
+        body: String(payload.body),
+        version,
+        draftVersion: `${draftId}:${version}`,
+        updatedAt: `2026-12-09T00:00:${String(version).padStart(2, "0")}Z`,
+      };
+      stored.set(threadId, next);
+      return next;
     }
     if (method === "DELETE") {
+      const url = new URL(path, "http://localhost");
+      const expectedVersion = url.searchParams.get("expectedVersion");
+      const forceDiscard = url.searchParams.get("forceDiscard") === "true";
+      const existing = stored.get(threadId) ?? null;
+      if (!forceDiscard && expectedVersion && existing && existing.draftVersion !== expectedVersion) {
+        throw makeConflictError("DRAFT_VERSION_CONFLICT", {
+          currentDraftVersion: existing.draftVersion,
+          currentDraft: existing,
+        });
+      }
       stored.delete(threadId);
-      return null;
+      return {
+        threadId,
+        deleted: Boolean(existing),
+        conflict: false,
+        currentDraftVersion: null,
+      };
     }
     return null;
+  };
+  const putDirect = (threadId: string, body: string) => {
+    const existing = stored.get(threadId);
+    const version = existing ? existing.version + 1 : 1;
+    const draftId = existing
+      ? existing.draftVersion.split(":")[0]
+      : `00000000-0000-4000-8000-${String(++nextSeq).padStart(12, "0")}`;
+    const next = {
+      threadId,
+      body,
+      version,
+      draftVersion: `${draftId}:${version}`,
+      updatedAt: `2026-12-09T00:00:${String(version).padStart(2, "0")}Z`,
+    };
+    stored.set(threadId, next);
+    return next;
   };
   return {
     calls,
     api,
+    putDirect,
     getStored: (threadId: string) => stored.get(threadId) ?? null,
     /** Lets the pending PUT finish. */
     release: () => {
@@ -434,11 +498,10 @@ describe("LND-R5-01 and LND-R5-02: the send confirmation and the draft writes", 
     expect(server.getStored("thread-r5-5")).toBeNull();
   });
 
-  it("removes the sent answer from the server even when the load of the draft failed", async () => {
-    // The load of the draft failed, so the client does not know what the server holds. The answer
-    // was sent anyway: the server must not keep it as a draft. The removal is idempotent, so a
-    // draft the operator never saw cannot be destroyed by accident — and the load has settled, so
-    // the removal does not overtake it.
+  it("skips unconditional DELETE when the load of the draft failed so an unseen cross-tab draft survives (Gate B #2)", async () => {
+    // The load of the draft failed, so the client never received a draftVersion and does not know
+    // what the server holds (another tab may have saved a newer draft). Automated send cleanup
+    // clears the local composer without sending an unconditional DELETE or forceDiscard.
     const calls: Call[] = [];
     const api: SupportDraftApiFn = async (path, options) => {
       const method = (options?.method ?? "GET").toUpperCase();
@@ -452,10 +515,10 @@ describe("LND-R5-01 and LND-R5-02: the send confirmation and the draft writes", 
     expect(controller.getSnapshot().status).toBe("error");
 
     controller.setBody("Отправленный ответ");
-    controller.markSent("thread-r5-7", controller.getSnapshot().revision);
+    controller.markSent("thread-r5-7", controller.getSnapshot().revision, null);
     await settle();
 
-    expect(calls.filter(call => call.method === "DELETE")).toHaveLength(1);
+    expect(calls.filter(call => call.method === "DELETE")).toHaveLength(0);
     expect(controller.getSnapshot().status).toBe("clean");
     expect(controller.getSnapshot().body).toBe("");
   });
@@ -480,7 +543,7 @@ describe("LND-R5-01 and LND-R5-02: the send confirmation and the draft writes", 
     expect(server.calls.filter(call => call.method === "DELETE")).toHaveLength(1);
   });
 
-  it("leaves every draft write of the workspace to the controller", async () => {
+  it("leaves every draft write of the workspace to the controller and uses apiRaw", async () => {
     const source = await readFile(
       new URL("../../apps/web/src/workspaces/SupportClaimsWorkspace.tsx", import.meta.url),
       "utf8",
@@ -488,7 +551,8 @@ describe("LND-R5-01 and LND-R5-02: the send confirmation and the draft writes", 
     // The workspace must not delete the draft behind the back of the controller: a DELETE that
     // overtakes a running PUT brings the sent answer back.
     expect(source).not.toMatch(/draft`[^\n]*method:\s*"DELETE"/);
-    expect(source).toContain("markSent(targetThreadId, capturedRevision)");
+    expect(source).not.toMatch(/\bfetch\s*\(/);
+    expect(source).toContain("markSent(targetThreadId, capturedRevision, capturedServerVersion)");
     expect(source).toContain("discardDraft(targetThreadId)");
   });
 
@@ -537,5 +601,303 @@ describe("LND-R5-01 and LND-R5-02: the send confirmation and the draft writes", 
     await controller.openThread("thread-pre07-sent");
     expect(controller.getSnapshot().body).toBe("");
     expect(controller.getSnapshot().status).toBe("clean");
+  });
+});
+
+describe("RC-B2 / LND-REL-02 / N00-Q03: draft CAS & cross-tab preservation", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("1. A read v1 -> B PUT v2 -> A markSent(..., v1) leaves Tab B's v2 untouched", async () => {
+    const server = draftServer();
+    server.release();
+    const v1 = server.putDirect("thread-cas-1", "Tab A draft v1");
+
+    const controllerA = createSupportDraftController({ api: server.api, formatError });
+    await controllerA.openThread("thread-cas-1");
+    expect(controllerA.getServerVersion("thread-cas-1")).toBe(v1.draftVersion);
+
+    // Tab B saves a newer draft v2 on the server.
+    const v2 = server.putDirect("thread-cas-1", "Tab B newer draft v2");
+
+    const sentRevision = controllerA.getSnapshot().revision;
+    const capturedServerVersion = controllerA.getServerVersion("thread-cas-1");
+    controllerA.markSent("thread-cas-1", sentRevision, capturedServerVersion);
+    await flush();
+
+    // Conditional DELETE used v1, hit 409 DRAFT_VERSION_CONFLICT, and preserved v2 cleanly.
+    const deleteCalls = server.calls.filter(c => c.method === "DELETE");
+    expect(deleteCalls).toHaveLength(1);
+    expect(deleteCalls[0].path).toContain(`expectedVersion=${encodeURIComponent(v1.draftVersion)}`);
+    expect(deleteCalls[0].path).not.toContain("forceDiscard");
+    expect(server.getStored("thread-cas-1")).toEqual(v2);
+    expect(controllerA.getSnapshot().body).toBe("");
+    expect(controllerA.getSnapshot().status).toBe("clean");
+    expect(controllerA.getSnapshot().error).toBeNull();
+  });
+
+  it("2. N00-Q03: captured non-null v1 + late GET returning v2 still uses v1 in markSent, NOT v2", async () => {
+    const server = draftServer();
+    server.release();
+    const v1 = server.putDirect("thread-cas-2", "Tab A draft v1");
+
+    const controllerA = createSupportDraftController({ api: server.api, formatError });
+    await controllerA.openThread("thread-cas-2");
+
+    // Capture version v1 BEFORE sendMessage, as SupportClaimsWorkspace does.
+    const sentRevision = controllerA.getSnapshot().revision;
+    const capturedVersion = controllerA.getServerVersion("thread-cas-2");
+    expect(capturedVersion).toBe(v1.draftVersion);
+
+    // Tab B saves v2 and a late GET updates Tab A's snapshot before markSent runs.
+    const v2 = server.putDirect("thread-cas-2", "Tab B newer draft v2");
+    await controllerA.openThread("thread-cas-2");
+    expect(controllerA.getServerVersion("thread-cas-2")).toBe(v2.draftVersion);
+
+    controllerA.markSent("thread-cas-2", sentRevision, capturedVersion);
+    await flush();
+
+    const deleteCalls = server.calls.filter(c => c.method === "DELETE");
+    expect(deleteCalls).toHaveLength(1);
+    expect(deleteCalls[0].path).toContain(`expectedVersion=${encodeURIComponent(v1.draftVersion)}`);
+    expect(deleteCalls[0].path).not.toContain(encodeURIComponent(v2.draftVersion));
+    expect(server.getStored("thread-cas-2")).toEqual(v2);
+  });
+
+  it("3. captured null + pending own PUT (rev 1 <= sentRev 2) commits v1 -> conditional DELETE cleans up v1", async () => {
+    const server = draftServer();
+    const controller = createSupportDraftController({ api: server.api, formatError });
+
+    await controller.openThread("thread-cas-3");
+    // rev 1: start PUT while server is empty (capturedServerVersion is null).
+    controller.setBody("Draft rev 1");
+    await vi.advanceTimersByTimeAsync(800);
+    expect(server.calls.filter(c => c.method === "PUT")).toHaveLength(1);
+
+    // rev 2: user types another char before clicking Send (while PUT rev 1 is still in-flight).
+    controller.setBody("Draft rev 1!");
+    const sentRev = controller.getSnapshot().revision;
+    const capturedVer = controller.getServerVersion("thread-cas-3");
+    expect(sentRev).toBe(2);
+    expect(capturedVer).toBeNull();
+
+    // Send finishes while PUT rev 1 (putRevision=1 <= sentRev=2) is still in-flight.
+    controller.markSent("thread-cas-3", sentRev, capturedVer);
+    server.release();
+    await flush();
+
+    // PUT committed v1, then conditional DELETE with v1 cleaned it up.
+    const deleteCalls = server.calls.filter(c => c.method === "DELETE");
+    expect(deleteCalls).toHaveLength(1);
+    expect(deleteCalls[0].path).toMatch(/expectedVersion=00000000-0000-4000-8000-\d+%3A1/);
+    expect(server.getStored("thread-cas-3")).toBeNull();
+    expect(controller.getSnapshot().status).toBe("clean");
+    expect(controller.getSnapshot().body).toBe("");
+  });
+
+  it("3b. pending own PUT for newer post-send edit (rev 2 > sentRev 1) is NOT deleted by markSent(rev 1)", async () => {
+    const server = draftServer();
+    const controller = createSupportDraftController({ api: server.api, formatError });
+
+    await controller.openThread("thread-cas-3b");
+    controller.setBody("Sent rev 1");
+    const sentRev = controller.getSnapshot().revision;
+    const capturedVer = controller.getServerVersion("thread-cas-3b");
+
+    // User types a new unsent reply (rev 2) and its PUT starts before markSent(rev 1) arrives.
+    controller.setBody("New unsent rev 2");
+    await vi.advanceTimersByTimeAsync(800);
+
+    controller.markSent("thread-cas-3b", sentRev, capturedVer);
+    server.release();
+    await flush();
+
+    expect(server.calls.filter(c => c.method === "DELETE")).toEqual([]);
+    expect(server.getStored("thread-cas-3b")?.body).toBe("New unsent rev 2");
+    expect(controller.getSnapshot().body).toBe("New unsent rev 2");
+  });
+
+  it("4a. lost PUT response (ambiguousPutBody) -> reconciling GET never adopts an unowned GET version for automated DELETE (Gate B P1 #3)", async () => {
+    const server = draftServer();
+    server.release();
+    let failNextPut = true;
+    const api: SupportDraftApiFn = async (path, options) => {
+      const method = (options?.method ?? "GET").toUpperCase();
+      if (method === "PUT" && failNextPut) {
+        failNextPut = false;
+        // Commit on server, then drop response before ACK reaches client.
+        await server.api(path, options);
+        throw new Error("Network timeout before ACK");
+      }
+      return server.api(path, options);
+    };
+
+    const controller = createSupportDraftController({ api, formatError });
+    await controller.openThread("thread-cas-4a");
+    controller.setBody("Ambiguous reply");
+    await vi.advanceTimersByTimeAsync(800);
+    await flush();
+
+    expect(controller.getServerVersion("thread-cas-4a")).toBeNull();
+    expect(server.getStored("thread-cas-4a")?.body).toBe("Ambiguous reply");
+
+    const sentRev = controller.getSnapshot().revision;
+    controller.markSent("thread-cas-4a", sentRev, null);
+    await flush();
+
+    // Must NOT treat matching GET text as proof of ownership (another tab could have saved same text).
+    expect(server.calls.map(c => c.method)).toEqual(["GET", "PUT", "GET"]);
+    expect(controller.getServerVersion("thread-cas-4a")).toBeNull();
+    expect(controller.getSnapshot().status).toBe("clean");
+  });
+
+  it("4b. lost PUT response (ambiguousPutBody) -> reconciling GET sees Tab B's different body -> preserves Tab B's draft", async () => {
+    const server = draftServer();
+    server.release();
+    let failNextPut = true;
+    const api: SupportDraftApiFn = async (path, options) => {
+      const method = (options?.method ?? "GET").toUpperCase();
+      if (method === "PUT" && failNextPut) {
+        failNextPut = false;
+        await server.api(path, options);
+        throw new Error("Network timeout before ACK");
+      }
+      return server.api(path, options);
+    };
+
+    const controller = createSupportDraftController({ api, formatError });
+    await controller.openThread("thread-cas-4b");
+    controller.setBody("Tab A ambiguous reply");
+    await vi.advanceTimersByTimeAsync(800);
+    await flush();
+
+    // Tab B overwrites the draft before Tab A sends.
+    const tabBDraft = server.putDirect("thread-cas-4b", "Tab B newer reply");
+
+    const sentRev = controller.getSnapshot().revision;
+    controller.markSent("thread-cas-4b", sentRev, null);
+    await flush();
+
+    expect(server.calls.map(c => c.method)).toEqual(["GET", "PUT", "GET"]);
+    expect(server.getStored("thread-cas-4b")).toEqual(tabBDraft);
+    expect(controller.getSnapshot().body).toBe("");
+    expect(controller.getSnapshot().status).toBe("clean");
+  });
+
+  it("5. stale PUT receives 409 DRAFT_VERSION_CONFLICT -> preserves local text, pauses autosave, and supports Overwrite / Adopt", async () => {
+    const server = draftServer();
+    server.release();
+    const controller = createSupportDraftController({ api: server.api, formatError });
+
+    await controller.openThread("thread-cas-5");
+    // Tab B creates a draft while Tab A thought the thread was empty (expectedVersion: null).
+    const tabBDraft = server.putDirect("thread-cas-5", "Tab B draft");
+
+    controller.setBody("Tab A local unsaved text");
+    await vi.advanceTimersByTimeAsync(800);
+    await flush();
+
+    // Local text preserved, autosave paused, conflictDraft populated.
+    expect(controller.getSnapshot().status).toBe("error");
+    expect(controller.getSnapshot().errorScope).toBe("save");
+    expect(controller.getSnapshot().body).toBe("Tab A local unsaved text");
+    expect(controller.getSnapshot().conflictDraft).toEqual({
+      body: tabBDraft.body,
+      draftVersion: tabBDraft.draftVersion,
+      updatedAt: tabBDraft.updatedAt,
+    });
+    expect(server.getStored("thread-cas-5")).toEqual(tabBDraft);
+
+    // No automatic retry loop on timers.
+    const putCountAtConflict = server.calls.filter(c => c.method === "PUT").length;
+    await vi.advanceTimersByTimeAsync(5000);
+    await flush();
+    expect(server.calls.filter(c => c.method === "PUT")).toHaveLength(putCountAtConflict);
+
+    // Operator chooses Overwrite -> adopts conflictDraft.draftVersion and saves local text.
+    await controller.resolveConflictOverwrite("thread-cas-5");
+    await flush();
+    expect(controller.getSnapshot().status).toBe("saved");
+    expect(controller.getSnapshot().conflictDraft).toBeNull();
+    expect(server.getStored("thread-cas-5")?.body).toBe("Tab A local unsaved text");
+
+    // Second conflict: Tab B updates again, operator chooses Adopt Server.
+    const tabB2 = server.putDirect("thread-cas-5", "Tab B v3 text");
+    controller.setBody("Another Tab A edit");
+    await vi.advanceTimersByTimeAsync(800);
+    await flush();
+    expect(controller.getSnapshot().status).toBe("error");
+    expect(controller.getSnapshot().conflictDraft?.draftVersion).toBe(tabB2.draftVersion);
+
+    controller.resolveConflictAdoptServer("thread-cas-5");
+    expect(controller.getSnapshot().body).toBe("Tab B v3 text");
+    expect(controller.getSnapshot().serverVersion).toBe(tabB2.draftVersion);
+    expect(controller.getSnapshot().status).toBe("saved");
+    expect(controller.getSnapshot().conflictDraft).toBeNull();
+  });
+
+  it("6. deliberate discardDraft uses forceDiscard=true when version unknown, whereas markSent NEVER passes forceDiscard=true", async () => {
+    const server = draftServer();
+    server.release();
+    server.putDirect("thread-cas-6a", "Server draft");
+    server.putDirect("thread-cas-6b", "Server draft");
+
+    const apiFailGet: SupportDraftApiFn = async (path, options) => {
+      if ((options?.method ?? "GET").toUpperCase() === "GET") {
+        throw new Error("GET 502");
+      }
+      return server.api(path, options);
+    };
+
+    // Case A: markSent with unknown version -> NO DELETE, NO forceDiscard=true.
+    const ctrlSent = createSupportDraftController({ api: apiFailGet, formatError });
+    await ctrlSent.openThread("thread-cas-6a");
+    ctrlSent.setBody("Local reply");
+    ctrlSent.markSent("thread-cas-6a", ctrlSent.getSnapshot().revision, null);
+    await flush();
+    expect(server.calls.filter(c => c.method === "DELETE")).toHaveLength(0);
+    expect(server.getStored("thread-cas-6a")?.body).toBe("Server draft");
+
+    // Case B: deliberate discardDraft with unknown version -> passes forceDiscard=true.
+    const ctrlDiscard = createSupportDraftController({ api: apiFailGet, formatError });
+    await ctrlDiscard.openThread("thread-cas-6b");
+    ctrlDiscard.discardDraft("thread-cas-6b");
+    await flush();
+    const deleteCalls = server.calls.filter(c => c.method === "DELETE");
+    expect(deleteCalls).toHaveLength(1);
+    expect(deleteCalls[0].path).toContain("forceDiscard=true");
+    expect(server.getStored("thread-cas-6b")).toBeNull();
+  });
+
+  it("7. positive control: own acknowledged sent draft v1 IS deleted cleanly with expectedVersion", async () => {
+    const server = draftServer();
+    server.release();
+    const controller = createSupportDraftController({ api: server.api, formatError });
+
+    await controller.openThread("thread-cas-7");
+    controller.setBody("Own acknowledged draft");
+    await vi.advanceTimersByTimeAsync(800);
+    await flush();
+
+    const v1 = server.getStored("thread-cas-7");
+    expect(v1).not.toBeNull();
+    const sentRev = controller.getSnapshot().revision;
+    const capturedVer = controller.getServerVersion("thread-cas-7");
+    expect(capturedVer).toBe(v1?.draftVersion);
+
+    controller.markSent("thread-cas-7", sentRev, capturedVer);
+    await flush();
+
+    const deleteCalls = server.calls.filter(c => c.method === "DELETE");
+    expect(deleteCalls).toHaveLength(1);
+    expect(deleteCalls[0].path).toContain(`expectedVersion=${encodeURIComponent(v1!.draftVersion)}`);
+    expect(server.getStored("thread-cas-7")).toBeNull();
+    expect(controller.getSnapshot().status).toBe("clean");
+    expect(controller.getSnapshot().body).toBe("");
   });
 });

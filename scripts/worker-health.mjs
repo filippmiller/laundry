@@ -117,6 +117,19 @@ function main() {
   const maxAgeMs = resolveMaxAgeMs();
   const heartbeat = readHeartbeatFile(filePath);
   const verdict = evaluateHeartbeat({ heartbeat, nowMs: Date.now(), maxAgeMs });
+  const jsonMode = process.argv.includes("--json");
+
+  if (jsonMode) {
+    console.log(JSON.stringify({
+      ok: verdict.ok,
+      reason: verdict.reason,
+      pid: heartbeat?.pid ?? null,
+      lastSuccessAt: heartbeat?.lastSuccessAt ?? null,
+      lastOrgErrors: heartbeat?.lastOrgErrors ?? 0,
+      build: heartbeat?.build ?? null,
+    }, null, 2));
+    process.exit(verdict.ok ? 0 : 1);
+  }
 
   if (verdict.ok) {
     console.log(`worker-health: ${verdict.reason}`);

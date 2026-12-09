@@ -1,0 +1,12 @@
+[Unit]
+Description=Laundry daily PostgreSQL and evidence storage backup
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/laundry/backup.env
+WorkingDirectory=/opt/laundry/src
+ExecStart=/opt/laundry/src/scripts/backup/backup-laundry.sh
+NoNewPrivileges=yes
+UMask=0077

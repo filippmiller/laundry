@@ -1,0 +1,11 @@
+[Unit]
+Description=Laundry backup freshness and SHA-256 integrity check
+After=local-fs.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/laundry/backup.env
+WorkingDirectory=/opt/laundry/src
+ExecStart=/opt/laundry/src/scripts/backup/check-backup-freshness.sh
+NoNewPrivileges=yes
+UMask=0077

@@ -55,8 +55,10 @@ import {
 import { completeShift, currentShift, getShiftReconciliation, openShift } from "../services/courier-shift.js";
 import {
   decideCompensation, deleteEvidence, exportMyPrivacyData, listEvidence, listMySessions, opsMetrics,
-  proposeCompensation, readEvidence, readEvidenceContent, registerEvidence, revokeOwnSession, searchOrders, uploadEvidence,
+  probeEvidenceStorageWritable, proposeCompensation, readEvidence, readEvidenceContent, registerEvidence,
+  revokeOwnSession, searchOrders, uploadEvidence,
 } from "../services/workspace.js";
+import { getBuildIdentity, queryAppliedMigrationsCount } from "../lib/build-identity.js";
 import { seedDemo } from "../services/seed.js";
 import { escalateOrder, listStuckOrders, resolveEscalation } from "../services/escalation.js";
 import { apiFinanceOverview } from "../services/api-overview.js";
@@ -305,8 +307,37 @@ export function buildApp(db: Db) {
   async function authHook(request: FastifyRequest) {
     assertTrustedOrigin(request);
     const token = (request.cookies as Record<string, string | undefined>)[SESSION_COOKIE];
-    (request as FastifyRequest & { principal?: Principal }).principal =
-      await principalFromToken(db, token, request.id);
+    const principal = await principalFromToken(db, token, request.id);
+    const actualScope = `${principal.organizationId}:${principal.userId}`;
+
+    // Enforce expected actor/session headers BEFORE any route handler, idempotency insert,
+    // DB mutation, audit event, or outbox write (LND-REL-01 / N00-C01..C02).
+    const rawActorScope = request.headers["x-actor-scope"];
+    if (rawActorScope !== undefined) {
+      const expectedScope = typeof rawActorScope === "string" ? rawActorScope.trim() : "";
+      if (!expectedScope || expectedScope !== actualScope) {
+        throw new AppError("SESSION_ACTOR_MISMATCH", "SESSION_ACTOR_MISMATCH");
+      }
+    }
+
+    const rawSessionId = request.headers["x-session-id"];
+    if (rawSessionId !== undefined) {
+      const expectedSessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
+      if (!expectedSessionId || !principal.sessionId || expectedSessionId !== principal.sessionId) {
+        throw new AppError("SESSION_ACTOR_MISMATCH", "SESSION_ACTOR_MISMATCH");
+      }
+    }
+
+    const rawExpectedActor = request.headers["x-expected-actor"];
+    if (rawExpectedActor !== undefined) {
+      const expectedActor = typeof rawExpectedActor === "string" ? rawExpectedActor.trim() : "";
+      if (!expectedActor || expectedActor !== actualScope) {
+        // Preserve Wave 11 error message contract ("ACTOR_SESSION_MISMATCH") with 409 status.
+        throw new AppError("SESSION_ACTOR_MISMATCH", "ACTOR_SESSION_MISMATCH");
+      }
+    }
+
+    (request as FastifyRequest & { principal?: Principal }).principal = principal;
   }
 
   function add(def: RouteDef) {
@@ -392,7 +423,7 @@ export function buildApp(db: Db) {
 
   add({
     method: "GET", path: "/health", summary: "Liveness", tags: ["System"], public: true,
-    handler: () => ({ status: "ok", service: "laundry", time: new Date().toISOString() }),
+    handler: () => ({ status: "ok", service: "laundry", buildId: getBuildIdentity("api").buildId, time: new Date().toISOString() }),
   });
   add({
     // The landing page used to guess whether a preview access key was needed from the mere
@@ -413,7 +444,22 @@ export function buildApp(db: Db) {
     handler: async ctx => {
       try {
         await db.execute(sql`SELECT 1`);
-        return { status: "ok", service: "laundry" };
+        const evidenceStorageWritable = await probeEvidenceStorageWritable();
+        if (!evidenceStorageWritable) {
+          ctx.reply.status(503);
+          return {
+            status: "error",
+            service: "laundry",
+            buildId: getBuildIdentity("api").buildId,
+            evidenceStorageWritable: false,
+          };
+        }
+        return {
+          status: "ok",
+          service: "laundry",
+          buildId: getBuildIdentity("api").buildId,
+          evidenceStorageWritable: true,
+        };
       } catch {
         // The orchestrator reads the status code: answering 200 while the database is down would
         // keep the instance in rotation even though every request fails. The driver error is
@@ -422,6 +468,19 @@ export function buildApp(db: Db) {
         return { status: "error", service: "laundry" };
       }
     },
+  });
+  add({
+    method: "GET", path: "/ops/build-identity", summary: "Non-secret runtime build & migration identity", tags: ["Ops"],
+    roles: [...ROLE_GROUPS.admin, "security_auditor"],
+    handler: async () => ({
+      ...getBuildIdentity("api"),
+      appliedMigrationsCount: await queryAppliedMigrationsCount(db),
+      providerModes: {
+        payment: process.env.PAYMENT_PROVIDER?.trim() || "fake",
+        fiscal: process.env.FISCAL_PROVIDER?.trim() || "stub",
+        otp: process.env.OTP_PROVIDER?.trim() || "fake",
+      },
+    }),
   });
   add({
     method: "GET", path: "/openapi.json", summary: "OpenAPI contract", tags: ["System"], public: true,
@@ -509,6 +568,7 @@ export function buildApp(db: Db) {
         maxAge: 12 * 60 * 60,
       });
       return {
+        sessionId: result.sessionId,
         userId: result.userId,
         organizationId: result.organizationId,
         roles: result.roles,
@@ -549,12 +609,13 @@ export function buildApp(db: Db) {
         previewEnabled: result.previewEnabled,
         organizationId: result.organizationId,
         previewRoles: result.previewRoles,
+        ...(result.sessionId ? { sessionId: result.sessionId } : {}),
       };
     },
   });
   add({
     method: "GET", path: "/me", summary: "Current principal", tags: ["Auth"],
-    handler: ctx => ({ ...ctx.principal, sessionId: undefined }),
+    handler: ctx => ({ ...ctx.principal }),
   });
   add({
     method: "GET", path: "/me/privacy-export", summary: "Export signed-in user's non-internal personal data", tags: ["Auth", "Customer"],
@@ -928,16 +989,30 @@ export function buildApp(db: Db) {
   add({
     method: "PUT", path: "/support/threads/:id/draft", summary: "Save my own draft reply for a support thread", tags: ["Support"],
     params: idSchema,
-    body: z.object({ body: z.string().max(20_000) }),
+    body: z.object({
+      body: z.string().max(20_000),
+      expectedVersion: z.string().min(1).max(128).nullable().optional(),
+      key: z.string().min(1).optional(),
+    }),
     handler: ctx => putThreadDraft(db, ctx.principal, {
-      threadId: ctx.params.id, body: ctx.body.body, key: idempotencyKey(ctx),
+      threadId: ctx.params.id,
+      body: ctx.body.body,
+      expectedVersion: ctx.body.expectedVersion,
+      key: ctx.body.key ?? idempotencyKey(ctx),
     }),
   });
   add({
     method: "DELETE", path: "/support/threads/:id/draft", summary: "Delete my own draft reply for a support thread", tags: ["Support"],
     params: idSchema,
+    query: z.object({
+      expectedVersion: z.string().min(1).max(128).optional(),
+      forceDiscard: z.enum(["true", "false"]).optional(),
+    }),
     handler: ctx => deleteThreadDraft(db, ctx.principal, {
-      threadId: ctx.params.id, key: idempotencyKey(ctx),
+      threadId: ctx.params.id,
+      key: idempotencyKey(ctx),
+      expectedVersion: ctx.query.expectedVersion as string | undefined,
+      forceDiscard: ctx.query.forceDiscard === "true",
     }),
   });
 
@@ -1338,19 +1413,11 @@ export function buildApp(db: Db) {
       purpose: z.string().min(3).max(60), mimeType: z.string().max(80).optional(),
       sizeBytes: z.number().int().min(0).max(52_428_800).optional(), key: z.string().min(1).optional(),
     }),
-    handler: ctx => {
-      const expectedActor = typeof ctx.request.headers["x-expected-actor"] === "string"
-        ? ctx.request.headers["x-expected-actor"].trim()
-        : "";
-      if (expectedActor && expectedActor !== `${ctx.principal.organizationId}:${ctx.principal.userId}`) {
-        throw new AppError("CONFLICT_VERSION", "ACTOR_SESSION_MISMATCH");
-      }
-      return registerEvidence(db, ctx.principal, {
-        ownerType: ctx.body.ownerType, ownerId: ctx.body.ownerId, objectKey: ctx.body.objectKey,
-        sha256: ctx.body.sha256, purpose: ctx.body.purpose, mimeType: ctx.body.mimeType,
-        sizeBytes: ctx.body.sizeBytes, key: ctx.body.key ?? idempotencyKey(ctx),
-      });
-    },
+    handler: ctx => registerEvidence(db, ctx.principal, {
+      ownerType: ctx.body.ownerType, ownerId: ctx.body.ownerId, objectKey: ctx.body.objectKey,
+      sha256: ctx.body.sha256, purpose: ctx.body.purpose, mimeType: ctx.body.mimeType,
+      sizeBytes: ctx.body.sizeBytes, key: ctx.body.key ?? idempotencyKey(ctx),
+    }),
   });
   add({
     method: "GET", path: "/evidence/:ownerType/:ownerId", summary: "Evidence registered for an order or claim", tags: ["Customer"],
@@ -1383,20 +1450,12 @@ export function buildApp(db: Db) {
       mimeType: z.string().max(80).optional(),
       key: z.string().min(1).optional(),
     }),
-    handler: ctx => {
-      const expectedActor = typeof ctx.request.headers["x-expected-actor"] === "string"
-        ? ctx.request.headers["x-expected-actor"].trim()
-        : "";
-      if (expectedActor && expectedActor !== `${ctx.principal.organizationId}:${ctx.principal.userId}`) {
-        throw new AppError("CONFLICT_VERSION", "ACTOR_SESSION_MISMATCH");
-      }
-      return uploadEvidence(db, ctx.principal, {
-        evidenceId: ctx.params.id,
-        contentBase64: ctx.body.contentBase64,
-        mimeType: ctx.body.mimeType,
-        key: ctx.body.key ?? idempotencyKey(ctx),
-      });
-    },
+    handler: ctx => uploadEvidence(db, ctx.principal, {
+      evidenceId: ctx.params.id,
+      contentBase64: ctx.body.contentBase64,
+      mimeType: ctx.body.mimeType,
+      key: ctx.body.key ?? idempotencyKey(ctx),
+    }),
   });
   add({
     method: "DELETE", path: "/evidence/:id", summary: "Delete evidence asset unless under legal hold", tags: ["Customer", "Support"],

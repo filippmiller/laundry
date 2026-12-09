@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Download, ShieldCheck, UserRound } from "lucide-react";
 import { api, dt } from "../api";
+import { invalidateAuthSession } from "../lib/session-lifecycle";
 import { formatError } from "../labels";
 import type { Me, Notice } from "../types";
 import { ModalDialog } from "./ModalDialog";
@@ -136,6 +137,7 @@ export function ProfilePanel({
         body: {},
       });
       if (isCurrent) {
+        invalidateAuthSession();
         notify({ kind: "error", text: "Текущая сессия отозвана — выполняется выход" });
         window.location.reload();
         return;

@@ -28,6 +28,8 @@
     "verify:wave8:ui": "node scripts/verify-wave8-ui.mjs",
     "verify:wave9:mounted": "node scripts/verify-wave9-mounted.mjs",
     "verify:wave11:crossbrowser": "node scripts/verify-wave11-crossbrowser.mjs",
+    "verify:n00:shared-cookie": "node scripts/verify-n00-shared-cookie.mjs",
+    "verify:evidence:durability": "tsx scripts/verify-evidence-durability.ts",
     "verify:mobile": "node scripts/verify-mobile-layout.mjs",
     "db:seed": "tsx src/scripts/seed-demo.ts",
     "db:drill": "tsx scripts/upgrade-restore-drill.ts",

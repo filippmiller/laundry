@@ -43,6 +43,11 @@ for (const m of webSrc.matchAll(/\bapi(?:<[\s\S]*?>)?\(\s*([`"'])([\s\S]*?)\1/g)
   calls.add(normalise(m[2]));
 }
 
+// 1b. apiRaw("path") — raw response helper of the web app.
+for (const m of webSrc.matchAll(/\bapiRaw\s*\(\s*([`"'])([\s\S]*?)\1/g)) {
+  calls.add(normalise(m[2]));
+}
+
 // 2. fetch("/api/v1/path") — the raw calls that bypass the client.
 for (const m of webSrc.matchAll(/\bfetch\(\s*([`"'])([\s\S]*?)\1/g)) {
   calls.add(normalise(m[2]));
@@ -62,6 +67,8 @@ const INDIRECT = new Map([
   // The web client itself prefixes every request with /api/v1 — a dynamic
   // path, not an endpoint.
   ["api/v1:param", "dynamic prefix of the web client (apps/web/src/api.ts)"],
+  // Authenticated ops/deployment verification receipt (probed by release/acceptance harnesses).
+  ["/ops/build-identity", "authenticated deployment build-identity receipt (WP02)"],
   // AdminWorkspace.runOpsAction(key, path, text) passes the path as a
   // variable, so the literal does not appear inside an api() call.
   ["/ops/outbox/drain", "AdminWorkspace.runOpsAction — the path is a variable"],

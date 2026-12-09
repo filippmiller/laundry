@@ -10,6 +10,7 @@ import { processPendingRefunds } from "../services/finance.js";
 import { processPaymentInbox, requeueFailedPaymentEvents } from "../services/payment-inbox.js";
 import { processOutbox, requeueFailedOutboxEvents } from "../services/outbox.js";
 import { runEvidenceRetentionSweep } from "../services/workspace.js";
+import { getBuildIdentity, type BuildIdentity } from "../lib/build-identity.js";
 
 /**
  * The worker heartbeat.
@@ -33,6 +34,12 @@ export interface WorkerHeartbeat {
   lastFailureAt: string | null;
   /** Message of the last failure, kept for the operator reading the file. */
   lastFailureMessage: string | null;
+  /** Process PID of the worker that wrote this heartbeat. */
+  pid: number;
+  /** Process PID of the worker that observed the last failure, if any. */
+  lastFailurePid: number | null;
+  /** Non-secret build identity of the worker process. */
+  build: BuildIdentity;
   /** ISO timestamp of the last write to this file, successful or not. */
   updatedAt: string;
 }
@@ -68,6 +75,9 @@ export function buildHeartbeat(summary: WorkerCycleSummary, now: Date = new Date
     lastOrgErrors: summary.orgErrors ?? 0,
     lastFailureAt: null,
     lastFailureMessage: null,
+    pid: process.pid,
+    lastFailurePid: null,
+    build: getBuildIdentity("worker"),
     updatedAt: at,
   };
 }
@@ -91,6 +101,9 @@ export function markCycleFailure(
     lastOrgErrors: previous?.lastOrgErrors ?? 0,
     lastFailureAt: at,
     lastFailureMessage: error instanceof Error ? error.message : String(error),
+    pid: process.pid,
+    lastFailurePid: process.pid,
+    build: getBuildIdentity("worker"),
     updatedAt: at,
   };
 }

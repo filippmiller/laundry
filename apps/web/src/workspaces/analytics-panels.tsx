@@ -191,8 +191,18 @@ export function FinanceMoneyPanel({
   const generationRef = useRef<RequestGeneration | null>(null);
   if (generationRef.current === null) generationRef.current = createRequestGeneration();
   const generation = generationRef.current;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generation.invalidate();
+    };
+  }, [generation]);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
     // A fresh load opens a new generation and closes every request that is still running.
     const token = generation.beginFresh();
     setBusy(true);
@@ -200,17 +210,17 @@ export function FinanceMoneyPanel({
     try {
       const analytics = await api<FinanceAnalyticsDto>("/finance/analytics");
       // A late answer of an older request must not replace the current numbers.
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setData(analytics);
       onPendingRefundsChange?.(analytics.receivables.pendingRefundKopeks ?? 0);
     } catch (err) {
       // A stale error must not be shown and must not switch off the spinner of the running request.
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setError(formatError(err));
       notify({ kind: "error", text: formatError(err) });
     } finally {
       // Only the request that owns the panel may switch the spinner off.
-      if (generation.isCurrent(token)) setBusy(false);
+      if (mountedRef.current && generation.isCurrent(token)) setBusy(false);
     }
   }, [notify, onPendingRefundsChange, refreshToken, generation]);
 
@@ -470,21 +480,31 @@ export function CustomerMoneyPanel({ notify }: { notify: NotifyFn }) {
   const generationRef = useRef<RequestGeneration | null>(null);
   if (generationRef.current === null) generationRef.current = createRequestGeneration();
   const generation = generationRef.current;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generation.invalidate();
+    };
+  }, [generation]);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
     const token = generation.beginFresh();
     setBusy(true);
     setError(null);
     try {
       const next = await api<CustomerFinanceDto>("/customer/finance");
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setData(next);
     } catch (err) {
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setError(formatError(err));
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      if (generation.isCurrent(token)) setBusy(false);
+      if (mountedRef.current && generation.isCurrent(token)) setBusy(false);
     }
   }, [notify, generation]);
 
@@ -664,21 +684,31 @@ export function ItemMixPanel({ notify, refreshToken }: { notify: NotifyFn; refre
   const generationRef = useRef<RequestGeneration | null>(null);
   if (generationRef.current === null) generationRef.current = createRequestGeneration();
   const generation = generationRef.current;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generation.invalidate();
+    };
+  }, [generation]);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
     const token = generation.beginFresh();
     setBusy(true);
     setError(null);
     try {
       const next = await api<ItemMixDto>(`/ops/item-mix?days=${days}`);
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setData(next);
     } catch (err) {
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setError(formatError(err));
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      if (generation.isCurrent(token)) setBusy(false);
+      if (mountedRef.current && generation.isCurrent(token)) setBusy(false);
     }
   }, [days, notify, refreshToken, generation]);
 
@@ -872,21 +902,31 @@ export function ChronometryPanel({ notify, refreshToken }: { notify: NotifyFn; r
   const generationRef = useRef<RequestGeneration | null>(null);
   if (generationRef.current === null) generationRef.current = createRequestGeneration();
   const generation = generationRef.current;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generation.invalidate();
+    };
+  }, [generation]);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
     const token = generation.beginFresh();
     setBusy(true);
     setError(null);
     try {
       const next = await api<ChronometryDto>(`/ops/chronometry?days=${days}`);
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setData(next);
     } catch (err) {
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setError(formatError(err));
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      if (generation.isCurrent(token)) setBusy(false);
+      if (mountedRef.current && generation.isCurrent(token)) setBusy(false);
     }
   }, [days, notify, refreshToken, generation]);
 
@@ -998,21 +1038,31 @@ export function ChurnPanel({ notify, refreshToken }: { notify: NotifyFn; refresh
   const generationRef = useRef<RequestGeneration | null>(null);
   if (generationRef.current === null) generationRef.current = createRequestGeneration();
   const generation = generationRef.current;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generation.invalidate();
+    };
+  }, [generation]);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
     const token = generation.beginFresh();
     setBusy(true);
     setError(null);
     try {
       const next = await api<ChurnDto>(`/ops/churn?days=${days}`);
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setData(next);
     } catch (err) {
-      if (!generation.isCurrent(token)) return;
+      if (!mountedRef.current || !generation.isCurrent(token)) return;
       setError(formatError(err));
       notify({ kind: "error", text: formatError(err) });
     } finally {
-      if (generation.isCurrent(token)) setBusy(false);
+      if (mountedRef.current && generation.isCurrent(token)) setBusy(false);
     }
   }, [days, notify, refreshToken, generation]);
 

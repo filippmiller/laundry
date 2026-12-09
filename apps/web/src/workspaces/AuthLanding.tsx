@@ -16,7 +16,7 @@ import { ApiError, api, dt, type DemoConfig } from "../api";
 import { Badge } from "../components/ui/Badge";
 import { formatError, ORDER_STATE_LABELS, ROLE_LABELS, stateLabel } from "../labels";
 
-export type Me = { userId: string; organizationId: string; roles: string[] };
+export type Me = { userId: string; organizationId: string; roles: string[]; sessionId?: string };
 
 type Props = {
   demo: DemoConfig | null;
@@ -198,7 +198,7 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
           ...(trimmedKey ? { previewKey: trimmedKey } : {}),
         },
       });
-      const me = await api<Me>("/me");
+      const me = await api<Me>("/me", { authMode: "bootstrap" });
       onAuthenticated(me, targetRole);
     } catch (err) {
       if (err instanceof ApiError && (err.code === "PREVIEW_KEY_REQUIRED" || err.status === 403)) {
@@ -294,7 +294,7 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
           code: otpCode.trim(),
         },
       });
-      const me = await api<Me>("/me");
+      const me = await api<Me>("/me", { authMode: "bootstrap" });
       onAuthenticated(me);
     } catch (err) {
       notify({ kind: "error", text: formatError(err) });

@@ -17,8 +17,12 @@ coverage
 .env.*
 !.env.example
 
-# Embedded PostgreSQL clusters and stray runtime output.
+# Embedded PostgreSQL clusters, local evidence bytes, and stray runtime output.
 .pgdata*
+.evidence-storage
+.evidence-storage*
+.media
+.media*
 *.log
 *.err
 

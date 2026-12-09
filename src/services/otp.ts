@@ -207,17 +207,18 @@ export async function verifyOtpChallenge(
     }
 
     const token = randomBytes(32).toString("base64url");
-    await tx.insert(sessions).values({
+    const [createdSession] = await tx.insert(sessions).values({
       userId: user.id,
       organizationId: input.organizationId,
       tokenHash: hashToken(token),
       expiresAt: new Date(Date.now() + SESSION_TTL_MS),
-    });
+    }).returning({ id: sessions.id });
 
     return {
       ok: true as const,
       value: {
         token,
+        sessionId: createdSession.id,
         userId: user.id,
         organizationId: input.organizationId,
         roles: roleRows.map(row => row.role),
@@ -291,14 +292,16 @@ export async function unlockPreviewAccess(
   }
 
   let sessionToken: string | null = null;
+  let sessionId: string | null = null;
   if (userId && role) {
     sessionToken = randomBytes(32).toString("base64url");
-    await db.insert(sessions).values({
+    const [createdSession] = await db.insert(sessions).values({
       userId,
       organizationId: tenant.id,
       tokenHash: hashToken(sessionToken),
       expiresAt: new Date(Date.now() + SESSION_TTL_MS),
-    });
+    }).returning({ id: sessions.id });
+    sessionId = createdSession.id;
   }
 
   await db.insert(auditEvents).values({
@@ -323,5 +326,6 @@ export async function unlockPreviewAccess(
     organizationId: tenant.id,
     previewRoles: allowedRoles,
     sessionToken,
+    sessionId,
   };
 }

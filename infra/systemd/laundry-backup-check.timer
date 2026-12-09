@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Laundry backup freshness and integrity every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

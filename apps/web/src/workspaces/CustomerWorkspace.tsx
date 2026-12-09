@@ -23,7 +23,7 @@ import {
   Trash2,
   Wallet,
 } from "lucide-react";
-import { ApiError, api, dt, money, newKey } from "../api";
+import { api, apiRaw, dt, money, newKey } from "../api";
 import { createRequestGeneration, type RequestGeneration } from "./request-generation";
 import { DocumentPrintModal, type DocumentKind } from "../components/DocumentPrintModal";
 import { EvidenceUploader } from "../components/EvidenceUploader";
@@ -402,18 +402,8 @@ async function fetchNotificationsPage(
 ): Promise<{ items: NotificationDto[]; totalUnread: number; nextCursor: string | null; hasMore: boolean }> {
   const params = new URLSearchParams({ limit: String(NOTIFICATIONS_PAGE_SIZE) });
   if (cursor) params.set("cursor", cursor);
-  const response = await fetch(
-    `/api/v1/notifications?${params.toString()}`,
-    { method: "GET", credentials: "include" },
-  );
+  const response = await apiRaw(`/notifications?${params.toString()}`);
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new ApiError(
-      payload?.error?.code ?? payload?.error?.message ?? "REQUEST_FAILED",
-      response.status,
-      payload?.error?.details,
-    );
-  }
   const items = Array.isArray(payload) ? (payload as NotificationDto[]) : [];
   const rawTotal = response.headers.get("X-Total-Unread");
   const parsedTotal = rawTotal !== null ? Number(rawTotal) : NaN;
@@ -724,22 +714,33 @@ function NewOrderTab({
     };
   }, []);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadCatalog = useCallback(async () => {
     try {
       const services = await api<CatalogServiceDto[]>("/catalog");
+      if (!mountedRef.current) return;
       setCatalog(services);
       setCatalogError(null);
       setServiceId((prev) => (prev && services.some((service) => service.id === prev) ? prev : services[0]?.id ?? ""));
     } catch (err) {
+      if (!mountedRef.current) return;
       setCatalogError(errorText(err));
     }
   }, []);
 
   const loadAddresses = useCallback(async () => {
     try {
-      setAddresses(await api<AddressDto[]>("/addresses"));
+      const list = await api<AddressDto[]>("/addresses");
+      if (mountedRef.current) setAddresses(list);
     } catch {
-      setAddresses([]);
+      if (mountedRef.current) setAddresses([]);
     }
   }, []);
 
@@ -1768,6 +1769,14 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
   const selectionGenRef = useRef(0);
   const [printDoc, setPrintDoc] = useState<{ kind: DocumentKind; id: string } | null>(null);
 
+  const orderBuildingId = useMemo(() => {
+    if (!detail || detail.id !== selectedId) return null;
+    const fromAddr = detail.addressId
+      ? addresses.find((a) => a.id === detail.addressId)?.buildingId
+      : undefined;
+    return detail.buildingId ?? fromAddr ?? null;
+  }, [detail, selectedId, addresses]);
+
   const rescheduleBuildings = useMemo(() => {
     const map = new Map<string, string>();
     for (const address of addresses) {
@@ -1780,8 +1789,12 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
         map.set(b.id, b.address);
       }
     }
-    return Array.from(map.entries()).map(([id, label]) => ({ id, label }));
-  }, [addresses, demo?.buildings]);
+    if (orderBuildingId) {
+      const label = map.get(orderBuildingId) ?? `Дом заказа (${orderBuildingId.slice(0, 8)})`;
+      return [{ id: orderBuildingId, label }];
+    }
+    return [];
+  }, [addresses, demo?.buildings, orderBuildingId]);
 
   const invoice = finance?.invoice ?? null;
   const hasPayableInvoice = Boolean(invoice && invoice.state === "open" && invoice.totalKopeks > 0);
@@ -1834,9 +1847,10 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
 
   const loadAddresses = useCallback(async () => {
     try {
-      setAddresses(await api<AddressDto[]>("/addresses"));
+      const list = await api<AddressDto[]>("/addresses");
+      if (mountedRef.current) setAddresses(list);
     } catch {
-      setAddresses([]);
+      if (mountedRef.current) setAddresses([]);
     }
   }, []);
 
@@ -2072,6 +2086,10 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
 
   const handleReschedule = async () => {
     if (!detail || detail.id !== selectedId) return;
+    if (!orderBuildingId || rescheduleBuildingId !== orderBuildingId) {
+      notify({ kind: "error", text: "Перенос слотов возможен только в пределах дома заказа" });
+      return;
+    }
     if (
       !rescheduleBuildingId ||
       rescheduleLoadingWindows ||
@@ -2179,6 +2197,7 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
           if (selectedIdRef.current === targetOrderId && selectionGenRef.current === targetGen) {
             setClaimDescription("");
             setClaimGarments([]);
+            setClaimEvidenceRefreshKey((key) => key + 1);
           }
           setClaimEvidenceByOwner((prev) => ({
             ...prev,
@@ -2188,7 +2207,6 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
               hasError: false,
             },
           }));
-          setClaimEvidenceRefreshKey((key) => key + 1);
           await loadClaims();
         }
       },
@@ -2282,12 +2300,13 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
   const rescheduleReady = Boolean(
     detail &&
     detail.id === selectedId &&
-    rescheduleBuildingId &&
+    orderBuildingId &&
+    rescheduleBuildingId === orderBuildingId &&
     !rescheduleLoadingWindows &&
     rescheduleWindowsOwner &&
     rescheduleWindowsOwner.orderId === detail.id &&
     rescheduleWindowsOwner.sessionId === rescheduleModalSessionRef.current &&
-    rescheduleWindowsOwner.buildingId === rescheduleBuildingId &&
+    rescheduleWindowsOwner.buildingId === orderBuildingId &&
     openReschedulePickup.some((window) => window.id === reschedulePickupId) &&
     openRescheduleDelivery.some((window) => window.id === rescheduleDeliveryId),
   );
@@ -2422,17 +2441,13 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
                 onClick={() => {
                   const sessionId = ++rescheduleModalSessionRef.current;
                   setRescheduleOpen(true);
-                  const orderAddressBuilding = detail.addressId
-                    ? addresses.find((a) => a.id === detail.addressId)?.buildingId
-                    : undefined;
-                  const initialBuilding =
-                    detail.buildingId ??
-                    orderAddressBuilding ??
-                    addresses[0]?.buildingId ??
-                    demo?.buildings?.[0]?.id ??
-                    "";
+                  const initialBuilding = orderBuildingId ?? "";
                   setRescheduleBuildingId(initialBuilding);
-                  void loadRescheduleWindows(initialBuilding, detail.id, sessionId);
+                  if (initialBuilding) {
+                    void loadRescheduleWindows(initialBuilding, detail.id, sessionId);
+                  } else {
+                    resetRescheduleWindows();
+                  }
                 }}
               >
                 <Calendar size={16} aria-hidden="true" />
@@ -2814,10 +2829,11 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
           <select
             id={`${uid}-reschedule-building`}
             value={rescheduleBuildingId}
+            disabled={!orderBuildingId}
             onChange={(event) => {
               const nextBuilding = event.target.value;
               setRescheduleBuildingId(nextBuilding);
-              if (detail && detail.id === selectedId) {
+              if (detail && detail.id === selectedId && orderBuildingId && nextBuilding === orderBuildingId) {
                 void loadRescheduleWindows(nextBuilding, detail.id, rescheduleModalSessionRef.current);
               } else {
                 resetRescheduleWindows();
@@ -2831,7 +2847,11 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
               </option>
             ))}
           </select>
-          <span className="muted">Новые слоты должны относиться к дому заказа.</span>
+          <span className="muted">
+            {orderBuildingId
+              ? "Новые слоты должны относиться к дому заказа."
+              : "Дом заказа не определён — перенос слотов недоступен."}
+          </span>
         </div>
         <div className="field">
           <label htmlFor={`${uid}-reschedule-pickup`}>Новое окно забора</label>
@@ -2894,6 +2914,14 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
   const [exporting, setExporting] = useState(false);
 
   const buildings = useMemo(() => demo?.buildings ?? [], [demo?.buildings]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!buildingId && buildings[0]?.id) {
@@ -2902,15 +2930,19 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
   }, [buildingId, buildings]);
 
   const loadAddresses = useCallback(async () => {
+    if (!mountedRef.current) return;
     setLoading(true);
     try {
-      setAddresses(await api<AddressDto[]>("/addresses"));
+      const list = await api<AddressDto[]>("/addresses");
+      if (!mountedRef.current) return;
+      setAddresses(list);
       setLoadError(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setAddresses([]);
       setLoadError(errorText(err));
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, []);
 
@@ -2934,14 +2966,15 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
           ...(notes.trim() ? { notes: notes.trim() } : {}),
         },
       });
+      if (!mountedRef.current) return;
       setApartment("");
       setNotes("");
       await loadAddresses();
-      notify({ kind: "ok", text: "Адрес добавлен" });
+      if (mountedRef.current) notify({ kind: "ok", text: "Адрес добавлен" });
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -2950,12 +2983,13 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
     notify(null);
     try {
       await api<{ addressId: string; removed: true }>(`/addresses/${addressId}`, { method: "DELETE" });
+      if (!mountedRef.current) return;
       await loadAddresses();
-      notify({ kind: "ok", text: "Адрес удалён" });
+      if (mountedRef.current) notify({ kind: "ok", text: "Адрес удалён" });
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -2964,6 +2998,7 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
     notify(null);
     try {
       const payload = await api<unknown>("/me/privacy-export");
+      if (!mountedRef.current) return;
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -2975,9 +3010,9 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
       URL.revokeObjectURL(url);
       notify({ kind: "ok", text: "Выгрузка персональных данных сформирована" });
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setExporting(false);
+      if (mountedRef.current) setExporting(false);
     }
   };
 
@@ -3128,6 +3163,14 @@ function NotificationsTab({
   notify: NotifyFn;
 }) {
   const [busy, setBusy] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const markRead = async (ids: string[]) => {
     if (ids.length === 0) return;
@@ -3138,15 +3181,17 @@ function NotificationsTab({
         method: "POST",
         body: { ids },
       });
+      if (!mountedRef.current) return;
       await onReload();
+      if (!mountedRef.current) return;
       notify({
         kind: "ok",
         text: ids.length === 1 ? "Уведомление отмечено прочитанным" : "Уведомления отмечены прочитанными",
       });
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -3159,7 +3204,9 @@ function NotificationsTab({
         method: "POST",
         body: { all: true },
       });
+      if (!mountedRef.current) return;
       await onReload();
+      if (!mountedRef.current) return;
       notify({
         kind: "ok",
         text: res.marked > 0
@@ -3167,9 +3214,9 @@ function NotificationsTab({
           : "Все уведомления уже прочитаны",
       });
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -3333,23 +3380,8 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
   const fetchThreadsPage = useCallback(async (cursor?: string | null) => {
     const params = new URLSearchParams({ limit: "50" });
     if (cursor) params.set("cursor", cursor);
-    const response = await fetch(`/api/v1/support/threads?${params.toString()}`, {
-      method: "GET",
-      credentials: "include",
-    });
+    const response = await apiRaw(`/support/threads?${params.toString()}`);
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new ApiError(
-        typeof payload?.error?.code === "string"
-          ? payload.error.code
-          : typeof payload?.error?.message === "string"
-            ? payload.error.message
-            : "REQUEST_FAILED",
-        response.status,
-        payload?.error?.details,
-        typeof payload?.error?.message === "string" ? payload.error.message : undefined,
-      );
-    }
     const items: ThreadDto[] = Array.isArray(payload) ? (payload as ThreadDto[]) : [];
     const rawTotal = response.headers.get("X-Total-Count");
     const parsedTotal = rawTotal !== null ? Number(rawTotal) : NaN;
@@ -3441,6 +3473,7 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
   }, [loadThreads, loadReviews, threadGen, threadsGen, reviewsGen]);
 
   const handleToggleLike = async (review: ReviewDto) => {
+    if (!mountedRef.current) return;
     setBusy(`like-${review.id}`);
     notify(null);
     try {
@@ -3449,11 +3482,12 @@ function SupportTab({ notify }: { notify: NotifyFn }) {
       } else {
         await api(`/reviews/${review.id}/like`, { method: "POST", body: {} });
       }
+      if (!mountedRef.current) return;
       await loadReviews();
     } catch (err) {
-      notify({ kind: "error", text: errorText(err) });
+      if (mountedRef.current) notify({ kind: "error", text: errorText(err) });
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   };
 

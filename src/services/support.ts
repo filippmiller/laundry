@@ -344,20 +344,68 @@ export async function reopenThread(
   });
 }
 
+const PG_INT4_MAX = 2_147_483_647;
+const DRAFT_VERSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function formatDraftVersion(id: string, version: number): string {
+  return `${id}:${version}`;
+}
+
+export function parseDraftVersion(raw: string): { id: string; version: number } | null {
+  const trimmed = raw.trim();
+  const sep = trimmed.lastIndexOf(":");
+  if (sep <= 0) return null;
+  const id = trimmed.slice(0, sep);
+  const verStr = trimmed.slice(sep + 1);
+  if (!DRAFT_VERSION_UUID_RE.test(id)) return null;
+  if (!/^[1-9]\d*$/.test(verStr)) return null;
+  const version = Number(verStr);
+  if (!Number.isSafeInteger(version) || version < 1 || version > PG_INT4_MAX) return null;
+  return { id, version };
+}
+
+function serializeDraftRow(draft: {
+  id: string;
+  threadId: string;
+  body: string;
+  version: number;
+  updatedAt: Date;
+}) {
+  return {
+    threadId: draft.threadId,
+    body: draft.body,
+    version: draft.version,
+    draftVersion: formatDraftVersion(draft.id, draft.version),
+    updatedAt: draft.updatedAt.toISOString(),
+  };
+}
+
 /**
  * Saves the reply the support agent is writing.
  *
  * The draft belongs to its author and to nobody else: one row per (thread, author), readable only
  * by the author. It is stored on the server so a reload or a switch to another thread does not
  * throw the text away.
+ *
+ * Supports optimistic compare-and-swap via `expectedVersion`:
+ * - `expectedVersion === null`: assert no draft exists yet (INSERT ... ON CONFLICT DO NOTHING).
+ * - `expectedVersion: "<id>:<version>"`: conditional UPDATE matching both `id` and `version`.
+ * - `expectedVersion === undefined`: legacy upsert bumping `version + 1`.
  */
 export async function putThreadDraft(
   db: Db,
   principal: Principal,
-  input: { threadId: string; body: string; key: string },
+  input: { threadId: string; body: string; key: string; expectedVersion?: string | null },
 ) {
   assertRole(principal, ...SUPPORT_ROLES);
   if (input.body.trim().length < 1) throw new AppError("VALIDATION_ERROR", "DRAFT_BODY_REQUIRED");
+  const parsedExpected =
+    typeof input.expectedVersion === "string"
+      ? parseDraftVersion(input.expectedVersion)
+      : null;
+  if (typeof input.expectedVersion === "string" && !parsedExpected) {
+    throw new AppError("VALIDATION_ERROR", "INVALID_DRAFT_VERSION");
+  }
   return withIdempotencyFlat(db, {
     organizationId: principal.organizationId, scope: "support:draft", key: input.key, actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
@@ -366,20 +414,91 @@ export async function putThreadDraft(
     if (thread.state !== "open") {
       throw new AppError("INVALID_TRANSITION", "THREAD_CLOSED", { state: thread.state });
     }
+
+    const loadCurrentDraft = async () => {
+      const [existing] = await tx.select({
+        id: supportMessageDrafts.id,
+        threadId: supportMessageDrafts.threadId,
+        body: supportMessageDrafts.body,
+        version: supportMessageDrafts.version,
+        updatedAt: supportMessageDrafts.updatedAt,
+      }).from(supportMessageDrafts).where(and(
+        eq(supportMessageDrafts.organizationId, principal.organizationId),
+        eq(supportMessageDrafts.threadId, input.threadId),
+        eq(supportMessageDrafts.authorId, principal.userId),
+      )).limit(1);
+      return existing ? serializeDraftRow(existing) : null;
+    };
+
+    if (input.expectedVersion === null) {
+      const inserted = await tx.insert(supportMessageDrafts).values({
+        organizationId: principal.organizationId,
+        threadId: input.threadId,
+        authorId: principal.userId,
+        body: input.body,
+        version: 1,
+      }).onConflictDoNothing({
+        target: [supportMessageDrafts.threadId, supportMessageDrafts.authorId],
+      }).returning({
+        id: supportMessageDrafts.id,
+        threadId: supportMessageDrafts.threadId,
+        body: supportMessageDrafts.body,
+        version: supportMessageDrafts.version,
+        updatedAt: supportMessageDrafts.updatedAt,
+      });
+      if (!inserted.length) {
+        const currentDraft = await loadCurrentDraft();
+        throw new AppError("DRAFT_VERSION_CONFLICT", "DRAFT_VERSION_CONFLICT", { currentDraft });
+      }
+      return serializeDraftRow(inserted[0]);
+    }
+
+    if (parsedExpected) {
+      const updated = await tx.update(supportMessageDrafts).set({
+        body: input.body,
+        version: sql`${supportMessageDrafts.version} + 1`,
+        updatedAt: new Date(),
+      }).where(and(
+        eq(supportMessageDrafts.organizationId, principal.organizationId),
+        eq(supportMessageDrafts.threadId, input.threadId),
+        eq(supportMessageDrafts.authorId, principal.userId),
+        eq(supportMessageDrafts.id, parsedExpected.id),
+        eq(supportMessageDrafts.version, parsedExpected.version),
+      )).returning({
+        id: supportMessageDrafts.id,
+        threadId: supportMessageDrafts.threadId,
+        body: supportMessageDrafts.body,
+        version: supportMessageDrafts.version,
+        updatedAt: supportMessageDrafts.updatedAt,
+      });
+      if (!updated.length) {
+        const currentDraft = await loadCurrentDraft();
+        throw new AppError("DRAFT_VERSION_CONFLICT", "DRAFT_VERSION_CONFLICT", { currentDraft });
+      }
+      return serializeDraftRow(updated[0]);
+    }
+
     const [draft] = await tx.insert(supportMessageDrafts).values({
       organizationId: principal.organizationId,
       threadId: input.threadId,
       authorId: principal.userId,
       body: input.body,
+      version: 1,
     }).onConflictDoUpdate({
       target: [supportMessageDrafts.threadId, supportMessageDrafts.authorId],
-      set: { body: input.body, updatedAt: new Date() },
+      set: {
+        body: input.body,
+        version: sql`${supportMessageDrafts.version} + 1`,
+        updatedAt: new Date(),
+      },
     }).returning({
+      id: supportMessageDrafts.id,
       threadId: supportMessageDrafts.threadId,
       body: supportMessageDrafts.body,
+      version: supportMessageDrafts.version,
       updatedAt: supportMessageDrafts.updatedAt,
     });
-    return { threadId: draft.threadId, body: draft.body, updatedAt: draft.updatedAt.toISOString() };
+    return serializeDraftRow(draft);
   });
 }
 
@@ -391,8 +510,10 @@ export async function getThreadDraft(
 ) {
   assertRole(principal, ...SUPPORT_ROLES);
   const [draft] = await db.select({
+    id: supportMessageDrafts.id,
     threadId: supportMessageDrafts.threadId,
     body: supportMessageDrafts.body,
+    version: supportMessageDrafts.version,
     updatedAt: supportMessageDrafts.updatedAt,
   }).from(supportMessageDrafts).where(and(
     eq(supportMessageDrafts.organizationId, principal.organizationId),
@@ -400,25 +521,70 @@ export async function getThreadDraft(
     eq(supportMessageDrafts.authorId, principal.userId),
   )).limit(1);
   if (!draft) return null;
-  return { threadId: draft.threadId, body: draft.body, updatedAt: draft.updatedAt.toISOString() };
+  return serializeDraftRow(draft);
 }
 
-/** Deletes the caller's own draft. A missing draft is not an error. */
+/**
+ * Deletes the caller's own draft.
+ *
+ * When `expectedVersion` is provided (and `forceDiscard` is not set), executes atomic conditional
+ * DELETE matching both `id` and `version`; if a newer draft exists on the server, throws 409
+ * `DRAFT_VERSION_CONFLICT` with `{ currentDraftVersion, currentDraft }` WITHOUT deleting it.
+ */
 export async function deleteThreadDraft(
   db: Db,
   principal: Principal,
-  input: { threadId: string; key: string },
+  input: { threadId: string; key: string; expectedVersion?: string; forceDiscard?: boolean },
 ) {
   assertRole(principal, ...SUPPORT_ROLES);
+  const parsedExpected =
+    typeof input.expectedVersion === "string"
+      ? parseDraftVersion(input.expectedVersion)
+      : null;
+  if (typeof input.expectedVersion === "string" && !parsedExpected) {
+    throw new AppError("VALIDATION_ERROR", "INVALID_DRAFT_VERSION");
+  }
   return withIdempotencyFlat(db, {
     organizationId: principal.organizationId, scope: "support:draft_delete", key: input.key, actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
-    const deleted = await tx.delete(supportMessageDrafts).where(and(
+    const conditions = [
       eq(supportMessageDrafts.organizationId, principal.organizationId),
       eq(supportMessageDrafts.threadId, input.threadId),
       eq(supportMessageDrafts.authorId, principal.userId),
-    )).returning({ id: supportMessageDrafts.id });
-    return { threadId: input.threadId, deleted: deleted.length > 0 };
+    ];
+    if (parsedExpected && !input.forceDiscard) {
+      conditions.push(
+        eq(supportMessageDrafts.id, parsedExpected.id),
+        eq(supportMessageDrafts.version, parsedExpected.version),
+      );
+    }
+    const deleted = await tx.delete(supportMessageDrafts).where(and(...conditions)).returning({
+      id: supportMessageDrafts.id,
+    });
+    if (deleted.length > 0) {
+      return { threadId: input.threadId, deleted: true, conflict: false, currentDraftVersion: null };
+    }
+    if (parsedExpected && !input.forceDiscard) {
+      const [existing] = await tx.select({
+        id: supportMessageDrafts.id,
+        threadId: supportMessageDrafts.threadId,
+        body: supportMessageDrafts.body,
+        version: supportMessageDrafts.version,
+        updatedAt: supportMessageDrafts.updatedAt,
+      }).from(supportMessageDrafts).where(and(
+        eq(supportMessageDrafts.organizationId, principal.organizationId),
+        eq(supportMessageDrafts.threadId, input.threadId),
+        eq(supportMessageDrafts.authorId, principal.userId),
+      )).limit(1);
+      if (existing) {
+        const currentDraft = serializeDraftRow(existing);
+        throw new AppError("DRAFT_VERSION_CONFLICT", "DRAFT_VERSION_CONFLICT", {
+          currentDraftVersion: currentDraft.draftVersion,
+          currentDraft,
+        });
+      }
+    }
+    return { threadId: input.threadId, deleted: false, conflict: false, currentDraftVersion: null };
   });
 }

@@ -194,8 +194,26 @@ export const MAX_EVIDENCE_BYTES = 15 * 1024 * 1024; // 15 MB
 const SERVABLE_EVIDENCE_STATES = new Set(["verified", "retained", "legal_hold"]);
 const EVIDENCE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function evidenceStorageRoot(): string {
+export function evidenceStorageRoot(): string {
   return resolve(process.env.EVIDENCE_STORAGE_DIR ?? resolve(process.cwd(), ".evidence-storage"));
+}
+
+/**
+ * Verifies the configured evidence storage directory exists and is writable by the current
+ * process user (e.g. non-root `node` UID 1000 inside Docker). Never returns host paths.
+ */
+export async function probeEvidenceStorageWritable(): Promise<boolean> {
+  const root = evidenceStorageRoot();
+  const probeFile = resolve(root, `.write-probe-${randomUUID()}.tmp`);
+  try {
+    await mkdir(root, { recursive: true });
+    await writeFile(probeFile, "ok");
+    await unlink(probeFile).catch(() => undefined);
+    return true;
+  } catch {
+    await unlink(probeFile).catch(() => undefined);
+    return false;
+  }
 }
 
 function evidenceFilePath(organizationId: string, assetId: string): { dir: string; filePath: string } {
