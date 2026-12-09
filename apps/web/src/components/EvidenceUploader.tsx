@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Camera, FileCheck2, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import { ApiError, api, dt } from "../api";
+import { validateEvidenceRegisterAck, validateEvidenceUploadAck } from "./evidence-ack";
 import { EVIDENCE_PURPOSE_LABELS, formatError, stateLabel } from "../labels";
 import { Badge, type BadgeTone, Button, Card, CardBody, CardHeader } from "./ui";
 import {
@@ -9,9 +10,13 @@ import {
   evidenceOwnerKey,
   finishEvidenceUploadBatch,
   getOwnerUploadSnapshot,
+  isQueuedEvidenceConfirmed,
+  markQueuedEvidenceConfirmed,
+  releaseQueuedEvidenceUpload,
   setEvidenceUploadError,
   startEvidenceUploadBatch,
   subscribeEvidenceUploads,
+  tryClaimQueuedEvidenceUpload,
 } from "./evidence-upload-store";
 import {
   discardLegacyQuarantinedEvidence,
@@ -151,7 +156,7 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
  * reported as an error.
  */
 function isNetworkFailure(err: unknown): boolean {
-  if (err instanceof TypeError) return true; // fetch() rejects with TypeError on a network error.
+  if (err instanceof TypeError) return true; // fetch() rejects with TypeError on a network/protocol error.
   if (err instanceof DOMException && err.name === "NetworkError") return true;
   const message = err instanceof Error ? err.message.toLowerCase() : "";
   return message.includes("network") || message.includes("failed to fetch") || message.includes("offline");
@@ -480,13 +485,10 @@ export function EvidenceUploader({
         ...(stableKeys?.registerKey ? { key: stableKeys.registerKey } : {}),
       },
     });
-    const evidenceId = regRes.evidenceId ?? regRes.id;
-    if (!evidenceId) {
-      throw new Error("Сервер не вернул идентификатор зарегистрированного файла.");
-    }
+    const evidenceId = validateEvidenceRegisterAck(regRes);
     const contentBase64 = arrayBufferToBase64(buffer);
     ensureUploadActive();
-    await api(`/evidence/${evidenceId}/upload`, {
+    const uploadRes = await api<unknown>(`/evidence/${evidenceId}/upload`, {
       method: "POST",
       signal,
       ...(actorHeaders ? { headers: actorHeaders } : {}),
@@ -497,6 +499,7 @@ export function EvidenceUploader({
         ...(stableKeys?.uploadKey ? { key: stableKeys.uploadKey } : {}),
       },
     });
+    validateEvidenceUploadAck(uploadRes, evidenceId, sha256);
     return evidenceId;
   }, [purpose, currentActorKey]);
 
@@ -587,7 +590,16 @@ export function EvidenceUploader({
       ]);
       // The courier may have opened another order or logged out while the queue was read.
       if (activeOwnerRef.current.ownerKey !== targetOwnerKey || currentActorKey() !== targetActorKey) return;
-      setQueueView(prev => ({ ...prev, ownerKey: targetOwnerKey, items: rows }));
+      const staleConfirmedIds = rows
+        .filter(row => isQueuedEvidenceConfirmed(targetActorKey, row.id))
+        .map(row => row.id);
+      if (staleConfirmedIds.length > 0) {
+        void removeQueuedEvidence(staleConfirmedIds).catch(() => undefined);
+      }
+      const visibleRows = staleConfirmedIds.length > 0
+        ? rows.filter(row => !isQueuedEvidenceConfirmed(targetActorKey, row.id))
+        : rows;
+      setQueueView(prev => ({ ...prev, ownerKey: targetOwnerKey, items: visibleRows }));
       setLegacyQuarantinedItems(legacyRows);
     } catch {
       if (activeOwnerRef.current.ownerKey !== targetOwnerKey || currentActorKey() !== targetActorKey) return;
@@ -658,8 +670,15 @@ export function EvidenceUploader({
       const failed: QueuedEvidence[] = [];
       for (const row of rows) {
         if (isStopped()) break;
+        if (isQueuedEvidenceConfirmed(flushActorKey, row.id)) {
+          // Server already confirmed this row in this session; retry local IDB cleanup independently.
+          await removeQueuedEvidence([row.id]).catch(() => undefined);
+          continue;
+        }
         if (!pending.has(row.id)) continue;
+        if (row.actorKey && flushActorKey && row.actorKey !== flushActorKey) continue;
         if (inFlightFlushIdsRef.current.has(row.id)) continue;
+        if (!tryClaimQueuedEvidenceUpload(flushActorKey, row.id)) continue;
         inFlightFlushIdsRef.current.add(row.id);
         let rowUploaded = false;
         setQueueView(prev => ({
@@ -684,7 +703,15 @@ export function EvidenceUploader({
             row.purpose,
           );
           rowUploaded = true;
+          markQueuedEvidenceConfirmed(flushActorKey, row.id);
           uploaded.push(row);
+          // Remove each server-confirmed row immediately in its own try/catch so an IndexedDB
+          // deletion error never downgrades a confirmed upload into a failed retry.
+          try {
+            await removeQueuedEvidence([row.id]);
+          } catch {
+            // Kept marked as confirmed for this session in module store; idempotent keys protect reload.
+          }
         } catch (err) {
           if (isStopped() || (err instanceof DOMException && err.name === "AbortError")) break;
           const message = describeQueueError(formatError(err)) ?? "Причина ошибки неизвестна.";
@@ -696,14 +723,12 @@ export function EvidenceUploader({
         } finally {
           if (!rowUploaded) {
             inFlightFlushIdsRef.current.delete(row.id);
+            releaseQueuedEvidenceUpload(flushActorKey, row.id);
           }
           if (isSameActor()) {
             setQueueView(prev => ({ ...prev, inFlightIds: prev.inFlightIds.filter(id => id !== row.id) }));
           }
         }
-      }
-      if (uploaded.length) {
-        await removeQueuedEvidence(uploaded.map(row => row.id)).catch(() => undefined);
       }
       if (isStopped()) return;
       if (uploaded.length) {
@@ -760,32 +785,52 @@ export function EvidenceUploader({
 
   /** One row per queued photo: the state it is in and what may be done with it. */
   const queueRows = useMemo(() => {
+    const actorKey = currentActorKey();
     const byId = new Map<string, QueuedEvidence>();
-    for (const item of queue.items) byId.set(item.id, item);
+    const confirmedIds = new Set<string>();
+    for (const item of queue.items) {
+      byId.set(item.id, item);
+      if (isQueuedEvidenceConfirmed(actorKey, item.id)) {
+        confirmedIds.add(item.id);
+      }
+    }
     // The accepted photos are read per owner: the row of the previous order must not show up
     // under the order that is open now.
     const sentItems = sentPhotosFor(queueView.sentByOwner, currentOwnerKey);
-    for (const item of sentItems) byId.set(item.id, item);
+    for (const item of sentItems) {
+      byId.set(item.id, item);
+      confirmedIds.add(item.id);
+    }
     return deriveEvidenceQueueRows(
       [...byId.values()],
       queue.inFlightIds,
-      sentItems.map(item => item.id),
+      [...confirmedIds],
     );
-  }, [queue.items, queue.inFlightIds, queueView.sentByOwner, currentOwnerKey]);
+  }, [queue.items, queue.inFlightIds, queueView.sentByOwner, currentOwnerKey, currentActorKey]);
 
   /** Sends one photo of the queue again and tells the courier what came of it. */
   const retryQueuedEvidence = async (row: EvidenceQueueRow) => {
     if (inFlightFlushIdsRef.current.has(row.id)) return;
-    if (!evidenceRetryIds(queue.items).includes(row.id)) return;
     const record = queue.items.find(item => item.id === row.id);
     if (!record) return;
-    inFlightFlushIdsRef.current.add(row.id);
     const targetOwnerKey = currentOwnerKey;
     const targetActorKey = currentActorKey();
+    if (record.actorKey && targetActorKey && record.actorKey !== targetActorKey) return;
+    if (isQueuedEvidenceConfirmed(targetActorKey, row.id)) {
+      // Server already confirmed this row, only local IndexedDB cleanup failed previously:
+      // retry local removal independently without re-uploading (even when attempts === 0).
+      await removeQueuedEvidence([record.id]).catch(() => undefined);
+      await refreshQueue();
+      return;
+    }
+    if (!evidenceRetryIds(queue.items).includes(row.id)) return;
+    if (!tryClaimQueuedEvidenceUpload(targetActorKey, row.id)) return;
+    inFlightFlushIdsRef.current.add(row.id);
     const isSameActor = () => currentActorKey() === targetActorKey;
     const abortController = new AbortController();
     const unregisterAbort = registerEvidenceUploadAbort(abortController);
     const isStopped = () => abortController.signal.aborted || !isSameActor();
+    let rowUploaded = false;
     setQueueView(prev => ({
       ...prev,
       inFlightIds: prev.inFlightIds.includes(row.id) ? prev.inFlightIds : [...prev.inFlightIds, row.id],
@@ -807,7 +852,13 @@ export function EvidenceUploader({
         },
         record.purpose,
       );
-      await removeQueuedEvidence([record.id]).catch(() => undefined);
+      rowUploaded = true;
+      markQueuedEvidenceConfirmed(targetActorKey, record.id);
+      try {
+        await removeQueuedEvidence([record.id]);
+      } catch {
+        // Already confirmed on server; keep marked confirmed without failing retry.
+      }
       if (isStopped()) return;
       markQueueSent(targetOwnerKey, [record]);
       await refreshQueue();
@@ -824,6 +875,9 @@ export function EvidenceUploader({
       notify({ kind: "error", text: `Не удалось отправить «${record.fileName}»: ${message}` });
     } finally {
       inFlightFlushIdsRef.current.delete(row.id);
+      if (!rowUploaded) {
+        releaseQueuedEvidenceUpload(targetActorKey, row.id);
+      }
       unregisterAbort();
       if (isSameActor()) {
         setQueueView(prev => ({ ...prev, inFlightIds: prev.inFlightIds.filter(id => id !== row.id) }));

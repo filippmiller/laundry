@@ -16,7 +16,44 @@ export type OwnerUploadSnapshot = {
 
 const ownerEntries = new Map<string, OwnerUploadEntry>();
 const listeners = new Set<() => void>();
+const inFlightQueuedUploads = new Set<string>();
+const confirmedQueuedUploads = new Set<string>();
 let nextBatchGeneration = 0;
+
+function queuedUploadClaimKey(actorKey: string | undefined, rowId: string): string {
+  return `${actorKey ?? ""}:${rowId}`;
+}
+
+/**
+ * Module-level claim preventing concurrent duplicate uploads of the same queued row across
+ * component remounts (which would trigger 409 IDEMPOTENCY_IN_PROGRESS on the server).
+ */
+export function tryClaimQueuedEvidenceUpload(actorKey: string | undefined, rowId: string): boolean {
+  const key = queuedUploadClaimKey(actorKey, rowId);
+  if (inFlightQueuedUploads.has(key) || confirmedQueuedUploads.has(key)) {
+    return false;
+  }
+  inFlightQueuedUploads.add(key);
+  return true;
+}
+
+export function releaseQueuedEvidenceUpload(actorKey: string | undefined, rowId: string): void {
+  inFlightQueuedUploads.delete(queuedUploadClaimKey(actorKey, rowId));
+}
+
+/**
+ * Marks a queued row as server-confirmed for the current session even if local IndexedDB deletion
+ * throws, so an already-committed upload is never re-queued or retried as a fresh failure.
+ */
+export function markQueuedEvidenceConfirmed(actorKey: string | undefined, rowId: string): void {
+  const key = queuedUploadClaimKey(actorKey, rowId);
+  inFlightQueuedUploads.delete(key);
+  confirmedQueuedUploads.add(key);
+}
+
+export function isQueuedEvidenceConfirmed(actorKey: string | undefined, rowId: string): boolean {
+  return confirmedQueuedUploads.has(queuedUploadClaimKey(actorKey, rowId));
+}
 
 function notifyListeners() {
   for (const listener of listeners) {
@@ -162,5 +199,7 @@ export function resetEvidenceUploadStore(): void {
     }
   }
   ownerEntries.clear();
+  inFlightQueuedUploads.clear();
+  confirmedQueuedUploads.clear();
   notifyListeners();
 }

@@ -140,10 +140,46 @@ function assert(condition: unknown, message: string): asserts condition {
   }
 }
 
+function safeDecodeRfc3986(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function normalizePgUriForNodeClient(connectionString: string): string {
+  const parsed = new URL(connectionString);
+  if (!parsed.search) return parsed.toString();
+  const rawParts = parsed.search.slice(1).split("&").filter(Boolean);
+  const normalizedParts = rawParts.map(part => {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) return part;
+    const rawKey = part.slice(0, eqIdx);
+    const rawVal = part.slice(eqIdx + 1);
+    // Preserve literal '+' per RFC 3986 so Node pg (pg-connection-string) does not turn '+' into space.
+    return `${rawKey}=${rawVal.replace(/\+/g, "%2B")}`;
+  });
+  parsed.search = normalizedParts.length ? `?${normalizedParts.join("&")}` : "";
+  return parsed.toString();
+}
+
 function replaceDbInUrl(connectionString: string, dbName: string): string {
   const parsed = new URL(connectionString);
   parsed.pathname = `/${dbName}`;
-  return parsed.toString();
+  if (parsed.search) {
+    const kept = parsed.search
+      .slice(1)
+      .split("&")
+      .filter(Boolean)
+      .filter(part => {
+        const eqIdx = part.indexOf("=");
+        const rawKey = eqIdx === -1 ? part : part.slice(0, eqIdx);
+        return safeDecodeRfc3986(rawKey).trim().toLowerCase() !== "dbname";
+      });
+    parsed.search = kept.length ? `?${kept.join("&")}` : "";
+  }
+  return normalizePgUriForNodeClient(parsed.toString());
 }
 
 function findPgBinary(name: "pg_dump" | "pg_restore"): string | null {
@@ -217,26 +253,205 @@ export type EmbeddedPostgresHandle = {
   stop(): Promise<void>;
 };
 
-export function redactDatabaseCredentials(text: string): string {
-  return text.replace(/(postgres(?:ql)?:\/\/[^:/@\s]+:)[^@\s]+@/gi, "$1***@");
+const LIBPQ_URI_PARAM_TO_ENV = new Map<string, string>([
+  ["sslmode", "PGSSLMODE"],
+  ["sslrootcert", "PGSSLROOTCERT"],
+  ["sslcert", "PGSSLCERT"],
+  ["sslkey", "PGSSLKEY"],
+  ["sslcrl", "PGSSLCRL"],
+  ["sslcompression", "PGSSLCOMPRESSION"],
+  ["channel_binding", "PGCHANNELBINDING"],
+  ["connect_timeout", "PGCONNECT_TIMEOUT"],
+  ["application_name", "PGAPPNAME"],
+  ["options", "PGOPTIONS"],
+  ["target_session_attrs", "PGTARGETSESSIONATTRS"],
+  ["gssencmode", "PGGSSENCMODE"],
+  ["krbsrvname", "PGKRBSRVNAME"],
+  ["service", "PGSERVICE"],
+  ["passfile", "PGPASSFILE"],
+  ["requirepeer", "PGREQUIREPEER"],
+  ["client_encoding", "PGCLIENTENCODING"],
+  ["hostaddr", "PGHOSTADDR"],
+]);
+
+function decodeRfc3986Component(raw: string): string {
+  // RFC 3986 percent-decoding preserves literal `+` (unlike URLSearchParams which turns `+` into space).
+  return decodeURIComponent(raw);
 }
 
-function buildPgToolConnectionArgsAndEnv(connectionUrl: string): { args: string[]; env: NodeJS.ProcessEnv } {
-  const parsed = new URL(connectionUrl);
+function parseRawQueryParams(rawSearch: string): Map<string, string> {
+  const result = new Map<string, string>();
+  const trimmed = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  if (!trimmed) return result;
+  for (const part of trimmed.split("&")) {
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const rawKey = eqIdx === -1 ? part : part.slice(0, eqIdx);
+    const rawVal = eqIdx === -1 ? "" : part.slice(eqIdx + 1);
+    const key = decodeRfc3986Component(rawKey).trim();
+    if (!key) {
+      throw new Error("Invalid PostgreSQL connection URI: empty query parameter key");
+    }
+    const lowerKey = key.toLowerCase();
+    if (result.has(lowerKey)) {
+      throw new Error(`Invalid PostgreSQL connection URI: duplicate query parameter '${lowerKey}'`);
+    }
+    result.set(lowerKey, decodeRfc3986Component(rawVal));
+  }
+  return result;
+}
+
+function assertSafeCliArgValue(label: string, value: string): void {
+  if (value.startsWith("-") || /[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid PostgreSQL connection ${label}: unsafe CLI value`);
+  }
+}
+
+function assertSafeDbNameValue(value: string): void {
+  assertSafeCliArgValue("dbname", value);
+  if (value.includes("://") || /[=\s]/.test(value)) {
+    throw new Error("Invalid PostgreSQL connection dbname: URI or conninfo syntax is disallowed in database name");
+  }
+}
+
+export function redactDatabaseCredentials(text: string): string {
+  return text
+    // 1. postgres://[user]:password@host (supports empty user and percent-encoded passwords)
+    .replace(/(postgres(?:ql)?:\/\/[^:/@\s]*:)[^@\s]+@/gi, "$1***@")
+    // 2. URI query password=... or sslpassword=... including percent-encoded parameter names (e.g. %70assword=...) and quoted values
+    .replace(/([?&])([^=&#\s'"]+)=(?:'[^&#\s']*'|"[^&#\s"]*"|[^&#\s'"]*)/g, (full, sep: string, rawKey: string) => {
+      const decodedKey = safeDecodeRfc3986(rawKey).trim().toLowerCase();
+      if (decodedKey === "password" || decodedKey === "sslpassword") {
+        return `${sep}${rawKey}=***`;
+      }
+      return full;
+    })
+    // 3. libpq conninfo password='...' (handles escaped quotes \' and \\) or unquoted password=... (semicolons are valid password chars in libpq)
+    .replace(/(^|[\s,])((?:password|sslpassword)\s*=\s*)(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|(?:\\.|[^\s])+)/gi, "$1$2***")
+    // 4. Environment assignment PGPASSWORD=... / PGSSLPASSWORD=... (case-insensitive, quoted or unquoted, incl. semicolons)
+    .replace(/(\b(?:PGPASSWORD|PGSSLPASSWORD)=)(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s]+)/gi, "$1***");
+}
+
+function sanitizeErrorText(err: unknown): string {
+  if (err instanceof Error) {
+    const parts = [err.message];
+    const cause = (err as { cause?: unknown }).cause;
+    if (cause !== undefined) {
+      parts.push(`cause=${cause instanceof Error ? cause.message : String(cause)}`);
+    }
+    return redactDatabaseCredentials(parts.join(" | "));
+  }
+  return redactDatabaseCredentials(String(err));
+}
+
+export function buildPgToolConnectionArgsAndEnv(
+  connectionUrl: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): { args: string[]; env: NodeJS.ProcessEnv } {
+  let parsed: URL;
+  try {
+    parsed = new URL(connectionUrl);
+  } catch (err) {
+    throw new Error(`Invalid PostgreSQL connection URI: ${sanitizeErrorText(err)}`);
+  }
+
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    throw new Error(`Unsupported PostgreSQL URI protocol: ${parsed.protocol}`);
+  }
+
+  const rawAuthority = connectionUrl.slice(`${parsed.protocol}//`.length).split(/[/?#]/, 1)[0] ?? "";
+  const hostPortPart = rawAuthority.includes("@") ? rawAuthority.slice(rawAuthority.lastIndexOf("@") + 1) : rawAuthority;
+  if (hostPortPart.includes(",")) {
+    throw new Error("Unsupported PostgreSQL URI: multi-host comma-separated URIs are not supported by drill wrapper");
+  }
+
+  let queryParams: Map<string, string>;
+  try {
+    queryParams = parseRawQueryParams(parsed.search);
+  } catch (err) {
+    throw new Error(sanitizeErrorText(err));
+  }
+
+  // Scrub ALL ambient PG* variables case-insensitively (e.g. PGPASSWORD, pgpassword, PGREQUIREAUTH, PGSSLNEGOTIATION).
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith("PG")) {
+      delete env[key];
+    }
+  }
+
+  const rawHost = parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+    ? parsed.hostname.slice(1, -1)
+    : parsed.hostname;
+  const queryHost = queryParams.get("host");
+  if (rawHost && queryHost && rawHost !== queryHost) {
+    throw new Error("Conflicting PostgreSQL host in URI authority and query parameter 'host'");
+  }
+  const effectiveHost = rawHost || queryHost || "";
+
+  const rawPort = parsed.port;
+  const queryPort = queryParams.get("port");
+  if (rawPort && queryPort && rawPort !== queryPort) {
+    throw new Error("Conflicting PostgreSQL port in URI authority and query parameter 'port'");
+  }
+  const effectivePort = rawPort || queryPort || "";
+
+  const rawUser = parsed.username ? decodeRfc3986Component(parsed.username) : "";
+  const queryUser = queryParams.get("user");
+  if (rawUser && queryUser && rawUser !== queryUser) {
+    throw new Error("Conflicting PostgreSQL user in URI authority and query parameter 'user'");
+  }
+  const effectiveUser = rawUser || queryUser || "";
+
+  const rawDbName = parsed.pathname.replace(/^\/+/, "");
+  const decodedDbName = rawDbName ? decodeRfc3986Component(rawDbName) : "";
+  const queryDbName = queryParams.get("dbname");
+  if (decodedDbName && queryDbName && decodedDbName !== queryDbName) {
+    throw new Error("Conflicting PostgreSQL database in URI path and query parameter 'dbname'");
+  }
+  const effectiveDbName = decodedDbName || queryDbName || "";
+
+  const userinfoPassword = parsed.password ? decodeRfc3986Component(parsed.password) : "";
+  const queryPassword = queryParams.get("password") ?? "";
+  if (userinfoPassword && queryPassword && userinfoPassword !== queryPassword) {
+    throw new Error("Conflicting PostgreSQL password in URI userinfo and query parameter 'password'");
+  }
+  const effectivePassword = userinfoPassword || queryPassword;
+  if (effectivePassword) {
+    env.PGPASSWORD = effectivePassword;
+  }
+
+  for (const [paramKey, paramValue] of queryParams.entries()) {
+    if (paramKey === "password" || paramKey === "host" || paramKey === "port" || paramKey === "user" || paramKey === "dbname") {
+      continue;
+    }
+    const envVar = LIBPQ_URI_PARAM_TO_ENV.get(paramKey);
+    if (!envVar) {
+      throw new Error(`Unsupported PostgreSQL connection URI parameter '${paramKey}' in drill wrapper`);
+    }
+    env[envVar] = paramValue;
+  }
+
   const args: string[] = [];
-  if (parsed.hostname) args.push("-h", parsed.hostname);
-  if (parsed.port) args.push("-p", parsed.port);
-  if (parsed.username) args.push("-U", decodeURIComponent(parsed.username));
-  const dbName = parsed.pathname.replace(/^\/+/, "");
-  if (dbName) args.push("-d", decodeURIComponent(dbName));
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (parsed.password) {
-    env.PGPASSWORD = decodeURIComponent(parsed.password);
+  if (effectiveHost) {
+    assertSafeCliArgValue("host", effectiveHost);
+    args.push("-h", effectiveHost);
   }
-  const sslMode = parsed.searchParams.get("sslmode");
-  if (sslMode) {
-    env.PGSSLMODE = sslMode;
+  if (effectivePort) {
+    if (!/^\d+$/.test(effectivePort)) {
+      throw new Error("Invalid PostgreSQL connection port");
+    }
+    args.push("-p", effectivePort);
   }
+  if (effectiveUser) {
+    assertSafeCliArgValue("user", effectiveUser);
+    args.push("-U", effectiveUser);
+  }
+  if (effectiveDbName) {
+    assertSafeDbNameValue(effectiveDbName);
+    args.push("-d", effectiveDbName);
+  }
+
   return { args, env };
 }
 
@@ -252,7 +467,7 @@ function runPgToolSafely(bin: string, toolArgs: string[], connectionUrl: string)
         : Buffer.isBuffer(e.stderr)
           ? e.stderr.toString("utf8")
           : "";
-    const safeMsg = redactDatabaseCredentials(stderr.trim() || e.message || `${bin} failed`);
+    const safeMsg = redactDatabaseCredentials(stderr.trim() || sanitizeErrorText(err) || `${bin} failed`);
     throw new Error(`${bin} exited with status ${e.status ?? "unknown"}: ${safeMsg}`);
   }
 }
@@ -309,7 +524,8 @@ export async function startEmbeddedPostgresWithRetry(options: {
 }): Promise<{ server: EmbeddedPostgresHandle; port: number; dataDir: string; attempts: number }> {
   const maxAttempts = options.maxAttempts ?? 5;
   const pickPortFn = options.pickPort ?? ((attempt, pref) => resolveAvailablePort(attempt === 0 ? pref : undefined));
-  const warnFn = options.onCleanupWarning ?? (msg => console.warn(msg));
+  const rawWarnFn = options.onCleanupWarning ?? (msg => console.warn(msg));
+  const warnFn = (msg: string) => rawWarnFn(redactDatabaseCredentials(msg));
   const createInstanceFn =
     options.createInstance ??
     ((port, databaseDir, onDiagnostic) =>
@@ -322,7 +538,7 @@ export async function startEmbeddedPostgresWithRetry(options: {
         initdbFlags: ["--encoding=UTF8", "--locale=C"],
         onLog: () => undefined,
         onError: message => {
-          const text = String(message);
+          const text = redactDatabaseCredentials(String(message));
           onDiagnostic(text);
           console.error(text);
         },
@@ -339,7 +555,7 @@ export async function startEmbeddedPostgresWithRetry(options: {
       if (existsSync(attemptDir)) {
         rmSync(attemptDir, { recursive: true, force: true });
       }
-      instance = createInstanceFn(port, attemptDir, msg => capturedDiagnostics.push(msg));
+      instance = createInstanceFn(port, attemptDir, msg => capturedDiagnostics.push(redactDatabaseCredentials(msg)));
       await instance.initialise();
       await instance.start();
       return { server: instance, port, dataDir: attemptDir, attempts: attempt + 1 };
@@ -351,36 +567,34 @@ export async function startEmbeddedPostgresWithRetry(options: {
         try {
           await instance.stop();
         } catch (stopErr) {
-          cleanupErrors.push(`stop() failed: ${stopErr instanceof Error ? stopErr.message : String(stopErr)}`);
+          cleanupErrors.push(`stop() failed: ${sanitizeErrorText(stopErr)}`);
         }
       }
       const rmErr = await removeDirWithRetry(attemptDir, 5, options.cleanupDelayMs ?? 250);
       if (rmErr) {
-        cleanupErrors.push(`rmSync(${attemptDir}) failed: ${rmErr.message}`);
+        cleanupErrors.push(`rmSync(${attemptDir}) failed: ${sanitizeErrorText(rmErr)}`);
       }
       if (cleanupErrors.length > 0) {
         warnFn(`drill-0031: embedded startup cleanup warning (attempt ${attempt + 1}): ${cleanupErrors.join("; ")}`);
       }
       if (attempt === maxAttempts - 1 || !isRetryableEmbeddedStartError(err, capturedDiagnostics)) {
         const baseMsg =
-          err instanceof Error
-            ? err.message
-            : err === undefined || err === null
-              ? `EmbeddedPostgres startup rejected with ${String(err)}${capturedDiagnostics.length ? ` (${capturedDiagnostics.join(" | ")})` : ""}`
-              : String(err);
+          err === undefined || err === null
+            ? `EmbeddedPostgres startup rejected with ${String(err)}${capturedDiagnostics.length ? ` (${capturedDiagnostics.join(" | ")})` : ""}`
+            : sanitizeErrorText(err);
         const suffix = cleanupErrors.length > 0 ? ` [cleanup errors: ${cleanupErrors.join("; ")}]` : "";
-        throw new Error(`${baseMsg}${suffix}`);
+        throw new Error(redactDatabaseCredentials(`${baseMsg}${suffix}`));
       }
     }
   }
   const finalMsg =
-    lastError instanceof Error
-      ? lastError.message
+    lastError !== undefined && lastError !== null
+      ? sanitizeErrorText(lastError)
       : `Failed to start EmbeddedPostgres${lastDiagnostics.length ? `: ${lastDiagnostics.join(" | ")}` : ""}`;
-  throw new Error(finalMsg);
+  throw new Error(redactDatabaseCredentials(finalMsg));
 }
 
-function collectSourceIdentity() {
+export function collectSourceIdentity() {
   const tryGit = (args: string[]) => {
     try {
       return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
@@ -388,16 +602,18 @@ function collectSourceIdentity() {
       return null;
     }
   };
-  const gitHeadSha = tryGit(["rev-parse", "HEAD"]);
-  const gitTreeSha = tryGit(["rev-parse", "HEAD^{tree}"]);
+  const checkoutSha = tryGit(["rev-parse", "HEAD"]);
+  const checkoutTree = tryGit(["rev-parse", "HEAD^{tree}"]);
   const prHeadSha = process.env.PR_HEAD_SHA?.trim() || null;
   const prHeadTree = process.env.PR_HEAD_TREE?.trim() || null;
   return {
-    gitHeadSha,
-    gitTreeSha,
+    checkoutSha,
+    checkoutTree,
+    gitHeadSha: checkoutSha,
+    gitTreeSha: checkoutTree,
     prHeadSha,
     prHeadTree,
-    checkoutTreeEqualsPrHeadTree: prHeadTree && gitTreeSha ? prHeadTree === gitTreeSha : null,
+    checkoutTreeEqualsPrHeadTree: prHeadTree && checkoutTree ? prHeadTree === checkoutTree : null,
     githubRunId: process.env.GITHUB_RUN_ID ?? null,
     githubRunAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
     githubRef: process.env.GITHUB_REF ?? null,
@@ -1131,7 +1347,7 @@ async function main() {
     if (externalBaseUrl) {
       adminUrl = replaceDbInUrl(externalBaseUrl, "postgres");
       sourceUrl = replaceDbInUrl(externalBaseUrl, SRC_DB);
-      restoredUrl = explicitRestoreUrl ?? replaceDbInUrl(externalBaseUrl, RESTORED_DB);
+      restoredUrl = explicitRestoreUrl ? normalizePgUriForNodeClient(explicitRestoreUrl) : replaceDbInUrl(externalBaseUrl, RESTORED_DB);
     } else {
       const explicitPort = process.env.DRILL_PORT ? Number(process.env.DRILL_PORT) : undefined;
       const started = await startEmbeddedPostgresWithRetry({
@@ -1599,7 +1815,7 @@ async function main() {
     if (activeDataDir) {
       const rmErr = await removeDirWithRetry(activeDataDir, 5, 1_000);
       if (rmErr) {
-        console.warn("drill-0031: embedded dataDir cleanup warning:", rmErr.message);
+        console.warn("drill-0031: embedded dataDir cleanup warning:", sanitizeErrorText(rmErr));
       }
     }
     if (failed) process.exitCode = 1;

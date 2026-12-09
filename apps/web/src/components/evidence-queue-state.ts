@@ -72,6 +72,7 @@ const ERROR_TEXT_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/failed to fetch/i, "Нет связи с сервером."],
   [/network ?error/i, "Нет связи с сервером."],
   [/network request failed/i, "Нет связи с сервером."],
+  [/network response body.*(?:empty|truncated|malformed)/i, "Ответ сервера оборвался. Файл сохранён для повторной отправки."],
   [/offline/i, "Нет связи с сервером."],
   [/timed? ?out/i, "Сервер не ответил вовремя."],
   [/abort/i, "Отправка была прервана."],

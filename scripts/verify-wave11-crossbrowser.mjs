@@ -576,7 +576,7 @@ async function setBrowserOffline(context, page, engine, offline) {
   }, offline);
 }
 
-function collectSourceIdentity() {
+export function collectSourceIdentity() {
   const tryGit = args => {
     try {
       return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
@@ -584,16 +584,18 @@ function collectSourceIdentity() {
       return null;
     }
   };
-  const gitHeadSha = tryGit(["rev-parse", "HEAD"]);
-  const gitTreeSha = tryGit(["rev-parse", "HEAD^{tree}"]);
+  const checkoutSha = tryGit(["rev-parse", "HEAD"]);
+  const checkoutTree = tryGit(["rev-parse", "HEAD^{tree}"]);
   const prHeadSha = process.env.PR_HEAD_SHA?.trim() || null;
   const prHeadTree = process.env.PR_HEAD_TREE?.trim() || null;
   return {
-    gitHeadSha,
-    gitTreeSha,
+    checkoutSha,
+    checkoutTree,
+    gitHeadSha: checkoutSha,
+    gitTreeSha: checkoutTree,
     prHeadSha,
     prHeadTree,
-    checkoutTreeEqualsPrHeadTree: prHeadTree && gitTreeSha ? prHeadTree === gitTreeSha : null,
+    checkoutTreeEqualsPrHeadTree: prHeadTree && checkoutTree ? prHeadTree === checkoutTree : null,
     githubRunId: process.env.GITHUB_RUN_ID ?? null,
     githubRunAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
     githubRef: process.env.GITHUB_REF ?? null,
@@ -1143,7 +1145,134 @@ async function runEngineSuite(baseUrl, engine, engineIndex) {
         "expected original verified evidenceId to be replayed without duplicate",
       );
 
-      return `regDropKey=${initialRegDropMeta.registerKey}, upDropKey=${initialUpDropUpload.uploadKey}, duplicateAssets=0`;
+      // Subcase 6c (L11R3-C01): empty/whitespace HTTP 200 after real PG register commit AND after
+      // real PG upload commit must preserve stable keys, never delete unacknowledged rows, and
+      // converge to exactly +1 logical verified evidence asset.
+      const assetsBeforeEmpty200 = assetsAfterUpDrop;
+      const empty200Png = makeTestPng(`wave11-c01-empty200-${tag}-${Date.now()}`);
+      const empty200Sha = createHash("sha256").update(empty200Png).digest("hex");
+      const empty200FileName = `c01-empty200-${tag}.png`;
+      let emptyRegMeta = null;
+      let emptyRegInjected = false;
+
+      const emptyRegHandler = async route => {
+        const req = route.request();
+        if (!emptyRegInjected && req.method() === "POST" && new URL(req.url()).pathname === "/api/v1/evidence") {
+          emptyRegInjected = true;
+          const headers = req.headers();
+          const body = req.postDataJSON();
+          const upstream = await route.fetch();
+          assert.equal(upstream.status(), 200, `expected real POST /evidence commit 200 before empty-body fulfill, got ${upstream.status()}`);
+          const upstreamJson = await upstream.json();
+          emptyRegMeta = {
+            evidenceId: upstreamJson.evidenceId,
+            registerKey: headers["idempotency-key"],
+            objectKey: body?.objectKey,
+          };
+          await route.fulfill({ status: 200, contentType: "application/json", body: "" });
+          return;
+        }
+        await route.continue();
+      };
+
+      await page.route("**/api/v1/evidence", emptyRegHandler);
+      try {
+        const fileInput = courierUploader.locator('input[type="file"]:not([capture])');
+        await fileInput.setInputFiles({
+          name: empty200FileName,
+          mimeType: "image/png",
+          buffer: empty200Png,
+        });
+        await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          return snap.records.some(r => r.actorKey === actorAKey && r.fileName === empty200FileName);
+        }, "empty-200 register response fell back into IndexedDB v2 with preserved keys");
+      } finally {
+        await page.unroute("**/api/v1/evidence", emptyRegHandler);
+      }
+
+      assert.ok(emptyRegMeta?.registerKey, "empty-200 initial registerKey not captured");
+      const queuedEmpty200 = (await readEvidenceQueueFromIdb(page)).records.find(
+        r => r.actorKey === actorAKey && r.fileName === empty200FileName,
+      );
+      assert.ok(queuedEmpty200, "queued empty-200 record missing");
+      assert.equal(queuedEmpty200.objectKey, emptyRegMeta.objectKey, "empty-200 fallback objectKey diverged");
+      assert.equal(queuedEmpty200.registerKey, emptyRegMeta.registerKey, "empty-200 fallback registerKey diverged");
+
+      // Now inject whitespace-only HTTP 200 on the first upload attempt after real PG upload commit.
+      let emptyUpInjected = false;
+      let emptyUpKey = null;
+      const emptyUpHandler = async route => {
+        const req = route.request();
+        if (!emptyUpInjected && req.method() === "POST" && /^\/api\/v1\/evidence\/[^/]+\/upload$/.test(new URL(req.url()).pathname)) {
+          emptyUpInjected = true;
+          emptyUpKey = req.headers()["idempotency-key"];
+          const upstream = await route.fetch();
+          assert.equal(upstream.status(), 200, `expected real POST /upload commit 200 before whitespace fulfill, got ${upstream.status()}`);
+          await route.fulfill({ status: 200, contentType: "application/json", body: "   \n  " });
+          return;
+        }
+        await route.continue();
+      };
+
+      await page.route("**/api/v1/evidence/*/upload", emptyUpHandler);
+      try {
+        await dismissToastIfVisible(page);
+        const flushBtn = courierUploader.getByRole("button", { name: /Отправить очередь \(1\)/ });
+        await flushBtn.waitFor({ state: "visible", timeout: 15_000 });
+        await flushBtn.click();
+
+        await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          const rec = snap.records.find(r => r.actorKey === actorAKey && r.fileName === empty200FileName);
+          return Boolean(rec && rec.attempts >= 1);
+        }, "whitespace-200 upload response kept queued row intact with attempt recorded", 25_000);
+      } finally {
+        await page.unroute("**/api/v1/evidence/*/upload", emptyUpHandler);
+      }
+
+      assert.ok(emptyUpKey, "whitespace-200 uploadKey not captured");
+      assert.equal(emptyUpKey, queuedEmpty200.uploadKey, "uploadKey diverged on first retry");
+
+      // Final retry without fault must replay idempotently and drain queue with zero duplicates.
+      const finalEmptyRetryReqs = [];
+      const onFinalEmptyRetry = req => {
+        const pathname = new URL(req.url()).pathname;
+        if (req.method() === "POST" && /^\/api\/v1\/evidence(?:\/[^/]+\/upload)?$/.test(pathname)) {
+          finalEmptyRetryReqs.push({ pathname, headers: req.headers() });
+        }
+      };
+      page.on("request", onFinalEmptyRetry);
+      try {
+        await dismissToastIfVisible(page);
+        const retryBtn = courierUploader.getByRole("button", { name: /Повторить/ }).first();
+        await retryBtn.waitFor({ state: "visible", timeout: 15_000 });
+        await retryBtn.click();
+
+        await until(async () => {
+          const snap = await readEvidenceQueueFromIdb(page);
+          return snap.records.filter(r => r.actorKey === actorAKey).length === 0;
+        }, "empty-200 retry drained IndexedDB queue cleanly", 25_000);
+      } finally {
+        page.off("request", onFinalEmptyRetry);
+      }
+
+      const finalEmptyUpReq = finalEmptyRetryReqs.find(r => /^\/api\/v1\/evidence\/[^/]+\/upload$/.test(r.pathname));
+      assert.ok(finalEmptyUpReq, "expected final retry upload request after whitespace-200");
+      assert.equal(finalEmptyUpReq.headers["idempotency-key"], emptyUpKey, "final retry uploadKey diverged");
+
+      const assetsAfterEmpty200 = await fetchOrderEvidenceAssets(page, actorAOrderId);
+      assert.equal(
+        assetsAfterEmpty200.length,
+        assetsBeforeEmpty200.length + 1,
+        `expected exactly +1 asset after empty/whitespace-200 retries, got ${assetsAfterEmpty200.length - assetsBeforeEmpty200.length}`,
+      );
+      assert.ok(
+        assetsAfterEmpty200.some(a => a.id === emptyRegMeta.evidenceId && a.sha256 === empty200Sha && a.status === "verified"),
+        "expected original committed evidenceId to be verified after empty/whitespace-200 retries",
+      );
+
+      return `regDropKey=${initialRegDropMeta.registerKey}, upDropKey=${initialUpDropUpload.uploadKey}, empty200Key=${emptyRegMeta.registerKey}, duplicateAssets=0`;
     });
 
     // 7. Real IndexedDB v1 -> v2 Upgrade & Variant A Isolation Across Courier A -> Reassigned Courier B (L11R2-F01).
@@ -1450,7 +1579,12 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error(err);
-  process.exit(1);
-});
+const isDirectExecution =
+  Boolean(process.argv[1]) && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
+}

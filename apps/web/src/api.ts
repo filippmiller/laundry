@@ -52,7 +52,7 @@ export async function api<T>(
   // failure rather than an empty `{}` object.
   const rawBody = await response.text();
   if (!rawBody.trim()) {
-    return {} as T;
+    throw new TypeError("Network response body was empty or truncated JSON");
   }
   try {
     return JSON.parse(rawBody) as T;
