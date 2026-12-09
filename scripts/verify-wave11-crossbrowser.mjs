@@ -635,12 +635,25 @@ async function setBrowserOffline(context, page, engine, offline) {
 async function runEngineSuite(baseUrl, engine) {
   const browser = await engine.browserType.launch({ headless: true });
   const context = await browser.newContext(engine.contextOptions);
-  const page = await context.newPage();
+  let page = await context.newPage();
   if (engine.browserName === "webkit") {
     await installWebkitOfflineHooks(page);
   }
   const pageErrors = [];
   page.on("pageerror", err => pageErrors.push(err.message));
+
+  async function reopenPage() {
+    const targetUrl = page.url() && page.url().startsWith("http") ? page.url() : `${baseUrl}/`;
+    const oldPage = page;
+    page = await context.newPage();
+    if (engine.browserName === "webkit") {
+      await installWebkitOfflineHooks(page);
+    }
+    page.on("pageerror", err => pageErrors.push(err.message));
+    await oldPage.close().catch(() => undefined);
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded" });
+    return page.locator(".card.card--quiet", { hasText: /Фотофиксация (приёмки|выдачи)/ }).first();
+  }
 
   const tag = engine.id;
   const pngBuffer = makeTestPng(`wave11-${tag}-${Date.now()}`);
@@ -958,9 +971,11 @@ async function runEngineSuite(baseUrl, engine) {
         ],
       });
 
-      // Reload app so `evidence-offline-queue.ts`'s real `onupgradeneeded` (v1 -> v2) runs.
-      await page.reload({ waitUntil: "domcontentloaded" });
-      await courierUploader.waitFor({ state: "visible", timeout: 30_000 });
+      // Open a fresh tab in the same BrowserContext (preserves cookies + IndexedDB while avoiding
+      // Linux WebKitGTK WebProcess crashes on repeated in-tab reloads after IDB deletes/uploads)
+      // so `evidence-offline-queue.ts`'s real `onupgradeneeded` (v1 -> v2) runs on boot.
+      let upgradedUploader = await reopenPage();
+      await upgradedUploader.waitFor({ state: "visible", timeout: 30_000 });
 
       const upgradedSnap = await until(async () => {
         const snap = await readEvidenceQueueFromIdb(page);
@@ -976,15 +991,15 @@ async function runEngineSuite(baseUrl, engine) {
       assert.equal(upgradedSnap.version, EVIDENCE_DB_VERSION);
 
       // CourierUploader (`purpose="intake_condition"`) must see ONLY the 1 matching intake_condition item.
-      const claimBtn = courierUploader.getByRole("button", { name: /Восстановить фото до обновления \(1\)/ });
-      const discardBtn = courierUploader.getByRole("button", { name: /Удалить старую очередь/ });
+      const claimBtn = upgradedUploader.getByRole("button", { name: /Восстановить фото до обновления \(1\)/ });
+      let discardBtn = upgradedUploader.getByRole("button", { name: /Удалить старую очередь/ });
       await claimBtn.waitFor({ state: "visible", timeout: 20_000 });
       await discardBtn.waitFor({ state: "visible", timeout: 20_000 });
-      const twoItemBtnCount = await courierUploader.getByRole("button", { name: /Восстановить фото до обновления \(2\)/ }).count();
+      const twoItemBtnCount = await upgradedUploader.getByRole("button", { name: /Восстановить фото до обновления \(2\)/ }).count();
       assert.equal(twoItemBtnCount, 0, "cross-purpose claim_evidence record must not appear in intake_condition uploader");
 
       // Quarantined record must NOT appear in active queue rows before user explicitly claims it.
-      const textBeforeClaim = await courierUploader.innerText();
+      const textBeforeClaim = await upgradedUploader.innerText();
       assert.equal(textBeforeClaim.includes(v1IntakeFileName), false, "quarantined photo must not appear in active queue");
       assert.equal(textBeforeClaim.includes(v1OtherFileName), false, "other-purpose quarantined photo must not appear");
 
@@ -999,7 +1014,7 @@ async function runEngineSuite(baseUrl, engine) {
         return intakeRow?.actorKey === actorAKey && otherRow?.actorKey === LEGACY_QUARANTINE_ACTOR_KEY;
       }, "claimed intake_condition v1 record reassigned to actorAKey while claim_evidence remained quarantined");
 
-      const flushBtn = courierUploader.getByRole("button", { name: /Отправить очередь \(1\)/ });
+      const flushBtn = upgradedUploader.getByRole("button", { name: /Отправить очередь \(1\)/ });
       await flushBtn.waitFor({ state: "visible", timeout: 15_000 });
       await flushBtn.click();
 
@@ -1020,8 +1035,9 @@ async function runEngineSuite(baseUrl, engine) {
         pngBytes: pngBuffer,
       });
 
-      await page.reload({ waitUntil: "domcontentloaded" });
-      await courierUploader.waitFor({ state: "visible", timeout: 30_000 });
+      upgradedUploader = await reopenPage();
+      await upgradedUploader.waitFor({ state: "visible", timeout: 30_000 });
+      discardBtn = upgradedUploader.getByRole("button", { name: /Удалить старую очередь/ });
       await discardBtn.waitFor({ state: "visible", timeout: 20_000 });
       await discardBtn.click();
       await discardBtn.waitFor({ state: "hidden", timeout: 15_000 });
