@@ -584,9 +584,16 @@ function collectSourceIdentity() {
       return null;
     }
   };
+  const gitHeadSha = tryGit(["rev-parse", "HEAD"]);
+  const gitTreeSha = tryGit(["rev-parse", "HEAD^{tree}"]);
+  const prHeadSha = process.env.PR_HEAD_SHA?.trim() || null;
+  const prHeadTree = process.env.PR_HEAD_TREE?.trim() || null;
   return {
-    gitHeadSha: tryGit(["rev-parse", "HEAD"]),
-    gitTreeSha: tryGit(["rev-parse", "HEAD^{tree}"]),
+    gitHeadSha,
+    gitTreeSha,
+    prHeadSha,
+    prHeadTree,
+    checkoutTreeEqualsPrHeadTree: prHeadTree && gitTreeSha ? prHeadTree === gitTreeSha : null,
     githubRunId: process.env.GITHUB_RUN_ID ?? null,
     githubRunAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
     githubRef: process.env.GITHUB_REF ?? null,

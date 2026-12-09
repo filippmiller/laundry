@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -121,13 +121,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 11 Audit Closure Integrati
         .where(and(eq(evidenceAssets.organizationId, organizationId), eq(evidenceAssets.ownerId, orderId)))
         .orderBy(asc(evidenceAssets.id)),
       db
-        .select({
-          scope: idempotencyRecords.scope,
-          key: idempotencyRecords.key,
-          actorId: idempotencyRecords.actorId,
-          requestHash: idempotencyRecords.requestHash,
-          responseJson: idempotencyRecords.responseJson,
-        })
+        .select()
         .from(idempotencyRecords)
         .where(and(
           eq(idempotencyRecords.organizationId, organizationId),
@@ -135,27 +129,28 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 11 Audit Closure Integrati
         ))
         .orderBy(asc(idempotencyRecords.scope), asc(idempotencyRecords.key)),
       db
-        .select({
-          id: auditEvents.id,
-          action: auditEvents.action,
-          resourceType: auditEvents.resourceType,
-          resourceId: auditEvents.resourceId,
-        })
+        .select()
         .from(auditEvents)
         .where(and(eq(auditEvents.organizationId, organizationId), eq(auditEvents.resourceType, "evidence")))
         .orderBy(asc(auditEvents.id)),
       db
-        .select({
-          id: outboxEvents.id,
-          eventType: outboxEvents.eventType,
-          aggregateType: outboxEvents.aggregateType,
-          aggregateId: outboxEvents.aggregateId,
-        })
+        .select()
         .from(outboxEvents)
         .where(and(eq(outboxEvents.organizationId, organizationId), eq(outboxEvents.aggregateType, "evidence")))
         .orderBy(asc(outboxEvents.id)),
     ]);
-    const filesOnDisk = existsSync(orgDir) ? readdirSync(orgDir).sort() : [];
+    const filesOnDisk = existsSync(orgDir)
+      ? readdirSync(orgDir)
+          .sort()
+          .map(name => {
+            const bytes = readFileSync(resolve(orgDir, name));
+            return {
+              name,
+              sizeBytes: bytes.byteLength,
+              sha256: createHash("sha256").update(bytes).digest("hex"),
+            };
+          })
+      : [];
     return {
       evidenceAssets: assetsRows,
       idempotencyKeys: idemRows,

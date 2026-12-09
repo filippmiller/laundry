@@ -32,6 +32,18 @@ jobs:
       TEST_DATABASE_URL: postgres://laundry:laundry_test_only@127.0.0.1:5432/laundry_test
     steps:
       - uses: actions/checkout@v4
+      - name: Resolve reviewed PR head identity
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$PR_HEAD_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$PR_HEAD_SHA"
+            PR_HEAD_TREE=$(git rev-parse "${PR_HEAD_SHA}^{tree}")
+            echo "PR_HEAD_SHA=$PR_HEAD_SHA" >> "$GITHUB_ENV"
+            echo "PR_HEAD_TREE=$PR_HEAD_TREE" >> "$GITHUB_ENV"
+            echo "PR_BASE_SHA=$PR_BASE_SHA" >> "$GITHUB_ENV"
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -64,27 +76,30 @@ jobs:
         run: npm run db:drill:0031
       - name: Write CI quality provenance summary
         if: always()
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           mkdir -p temp/ci-artifacts
           node -e '
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
             const git = args => execFileSync("git", args, { encoding: "utf8" }).trim();
+            const checkoutSha = git(["rev-parse", "HEAD"]);
+            const checkoutTree = git(["rev-parse", "HEAD^{tree}"]);
+            const prHeadSha = process.env.PR_HEAD_SHA || null;
+            const prHeadTree = process.env.PR_HEAD_TREE || null;
             const provenance = {
               generatedAt: new Date().toISOString(),
               job: "quality",
               runId: process.env.GITHUB_RUN_ID ?? null,
               runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
               githubSha: process.env.GITHUB_SHA ?? null,
-              prHeadSha: process.env.PR_HEAD_SHA || null,
+              prHeadSha,
+              prHeadTree,
               prBaseSha: process.env.PR_BASE_SHA || null,
               githubRef: process.env.GITHUB_REF ?? null,
               headRef: process.env.GITHUB_HEAD_REF ?? null,
-              checkoutSha: git(["rev-parse", "HEAD"]),
-              checkoutTree: git(["rev-parse", "HEAD^{tree}"]),
+              checkoutSha,
+              checkoutTree,
+              checkoutTreeEqualsPrHeadTree: prHeadTree ? checkoutTree === prHeadTree : null,
             };
             fs.writeFileSync("temp/ci-artifacts/ci-quality-provenance.json", JSON.stringify(provenance, null, 2) + "\n");
           '
@@ -117,6 +132,18 @@ jobs:
       DATABASE_URL: postgres://laundry:laundry_test_only@127.0.0.1:5432/laundry
     steps:
       - uses: actions/checkout@v4
+      - name: Resolve reviewed PR head identity
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$PR_HEAD_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$PR_HEAD_SHA"
+            PR_HEAD_TREE=$(git rev-parse "${PR_HEAD_SHA}^{tree}")
+            echo "PR_HEAD_SHA=$PR_HEAD_SHA" >> "$GITHUB_ENV"
+            echo "PR_HEAD_TREE=$PR_HEAD_TREE" >> "$GITHUB_ENV"
+            echo "PR_BASE_SHA=$PR_BASE_SHA" >> "$GITHUB_ENV"
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -167,27 +194,30 @@ jobs:
           RECEIPT_OUT: temp/ci-artifacts/verify-wave11-crossbrowser.json
       - name: Write CI provenance summary
         if: always()
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           mkdir -p temp/ci-artifacts
           node -e '
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
             const git = args => execFileSync("git", args, { encoding: "utf8" }).trim();
+            const checkoutSha = git(["rev-parse", "HEAD"]);
+            const checkoutTree = git(["rev-parse", "HEAD^{tree}"]);
+            const prHeadSha = process.env.PR_HEAD_SHA || null;
+            const prHeadTree = process.env.PR_HEAD_TREE || null;
             const provenance = {
               generatedAt: new Date().toISOString(),
               job: "smoke",
               runId: process.env.GITHUB_RUN_ID ?? null,
               runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
               githubSha: process.env.GITHUB_SHA ?? null,
-              prHeadSha: process.env.PR_HEAD_SHA || null,
+              prHeadSha,
+              prHeadTree,
               prBaseSha: process.env.PR_BASE_SHA || null,
               githubRef: process.env.GITHUB_REF ?? null,
               headRef: process.env.GITHUB_HEAD_REF ?? null,
-              checkoutSha: git(["rev-parse", "HEAD"]),
-              checkoutTree: git(["rev-parse", "HEAD^{tree}"]),
+              checkoutSha,
+              checkoutTree,
+              checkoutTreeEqualsPrHeadTree: prHeadTree ? checkoutTree === prHeadTree : null,
             };
             fs.writeFileSync("temp/ci-artifacts/ci-provenance.json", JSON.stringify(provenance, null, 2) + "\n");
           '

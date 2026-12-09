@@ -187,8 +187,8 @@ export async function enqueueEvidence(
   actorKey?: string,
 ): Promise<QueuedEvidence> {
   const resolvedActorKey = (actorKey ?? entry.actorKey ?? activeActorKey)?.trim() || undefined;
-  if (!resolvedActorKey) {
-    throw new Error("Cannot enqueue offline evidence without an active actorKey");
+  if (!resolvedActorKey || resolvedActorKey === LEGACY_QUARANTINE_ACTOR_KEY) {
+    throw new Error("Cannot enqueue offline evidence without a valid active actorKey");
   }
   const bytes = entry.bytes ?? await entry.blob.arrayBuffer();
   const id = entry.id?.trim() || newId();
@@ -232,6 +232,9 @@ export async function listQueuedEvidence(
 ): Promise<QueuedEvidence[]> {
   if (!evidenceQueueAvailable()) return [];
   const resolvedActorKey = actorKey?.trim() ? actorKey.trim() : undefined;
+  if (resolvedActorKey === LEGACY_QUARANTINE_ACTOR_KEY) {
+    return [];
+  }
   if (resolvedActorKey === undefined && !options?.includeAll) {
     return [];
   }
@@ -254,6 +257,7 @@ export async function listQueuedEvidence(
     db.close();
   }
   return rows
+    .filter(row => Boolean(row.actorKey?.trim()) && row.actorKey !== LEGACY_QUARANTINE_ACTOR_KEY)
     .filter(row => (ownerType ? row.ownerType === ownerType : true))
     .filter(row => (ownerId ? row.ownerId === ownerId : true))
     .filter(row => (resolvedActorKey !== undefined ? row.actorKey === resolvedActorKey : true))

@@ -1,4 +1,4 @@
-import type { DemoConfig } from "./types";
+import type { DemoConfig } from "./types.js";
 
 export type { DemoConfig };
 
@@ -34,8 +34,8 @@ export async function api<T>(
     signal: options.signal,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
-  const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
     const code = typeof payload?.error?.code === "string"
       ? payload.error.code
       : typeof payload?.error?.message === "string"
@@ -44,7 +44,21 @@ export async function api<T>(
     const serverMessage = typeof payload?.error?.message === "string" ? payload.error.message : undefined;
     throw new ApiError(code, response.status, payload?.error?.details, serverMessage);
   }
-  return payload as T;
+  if (response.status === 204 || response.status === 205) {
+    return {} as T;
+  }
+  // Do NOT swallow body read failures on 2xx responses: if the TCP connection drops after
+  // HTTP 200 headers arrive, callers (e.g. offline evidence fallback) must observe a network
+  // failure rather than an empty `{}` object.
+  const rawBody = await response.text();
+  if (!rawBody.trim()) {
+    return {} as T;
+  }
+  try {
+    return JSON.parse(rawBody) as T;
+  } catch {
+    throw new TypeError("Network response body was truncated or malformed JSON");
+  }
 }
 
 export const newKey = () =>

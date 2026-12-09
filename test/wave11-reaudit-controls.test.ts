@@ -2,10 +2,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { api } from "../apps/web/src/api.js";
 import * as offlineQueue from "../apps/web/src/components/evidence-offline-queue.js";
 import {
   assertUnbalancedJournalRejected,
   pickEphemeralPort,
+  redactDatabaseCredentials,
   startEmbeddedPostgresWithRetry,
   verifyJournalLines,
 } from "../scripts/verify-upgrade-0030-to-0031.js";
@@ -19,11 +21,10 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
     }
   });
 
-  it("L11R2-F01: ordinary-user legacy v1 claim API is removed and listLegacyQuarantinedEvidence never exposes bytes/blobs", async () => {
+  it("L11R2-F01: ordinary-user legacy v1 claim API is removed, listLegacyQuarantinedEvidence omits bytes/blobs, and listQueuedEvidence excludes quarantined & unattributed records", async () => {
     // 1. Verify claimLegacyQuarantinedEvidence is completely absent from module exports (Variant A).
     expect("claimLegacyQuarantinedEvidence" in offlineQueue).toBe(false);
 
-    // 2. Verify listLegacyQuarantinedEvidence returns metadata-only summaries (no blob, no bytes).
     const rows = [
       {
         id: "v1-a-photo",
@@ -40,6 +41,18 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
         attempts: 0,
       },
       {
+        id: "v1-unattributed",
+        ownerType: "order",
+        ownerId: "order-reassigned-to-B",
+        purpose: "intake_condition",
+        fileName: "unattributed.png",
+        mimeType: "image/png",
+        sizeBytes: 12,
+        bytes: new Uint8Array([9, 9, 9, 9]).buffer,
+        createdAt: "2026-12-08T10:00:30.000Z",
+        attempts: 0,
+      },
+      {
         id: "v1-other-purpose",
         actorKey: offlineQueue.LEGACY_QUARANTINE_ACTOR_KEY,
         ownerType: "order",
@@ -50,6 +63,19 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
         sizeBytes: 12,
         bytes: new Uint8Array([5, 6, 7, 8]).buffer,
         createdAt: "2026-12-08T10:01:00.000Z",
+        attempts: 0,
+      },
+      {
+        id: "v2-owned-by-B",
+        actorKey: "org-1:courier-B",
+        ownerType: "order",
+        ownerId: "order-reassigned-to-B",
+        purpose: "intake_condition",
+        fileName: "courier-B-own.png",
+        mimeType: "image/png",
+        sizeBytes: 4,
+        bytes: new Uint8Array([42, 43, 44, 45]).buffer,
+        createdAt: "2026-12-08T10:02:00.000Z",
         attempts: 0,
       },
     ];
@@ -68,6 +94,14 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
             transaction() {
               const tx: Record<string, unknown> = {};
               tx.objectStore = () => ({
+                getAll() {
+                  const getAllReq: Record<string, unknown> = {};
+                  queueMicrotask(() => {
+                    getAllReq.result = rows;
+                    (getAllReq.onsuccess as (() => void) | undefined)?.();
+                  });
+                  return getAllReq;
+                },
                 index: () => ({
                   getAll(key: unknown) {
                     const getAllReq: Record<string, unknown> = {};
@@ -87,6 +121,7 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
         },
       };
 
+      // 2. listLegacyQuarantinedEvidence returns metadata-only summaries (no blob, no bytes).
       const summaries = await offlineQueue.listLegacyQuarantinedEvidence(
         "order",
         "order-reassigned-to-B",
@@ -106,9 +141,54 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
       });
       expect("blob" in summaries[0]).toBe(false);
       expect("bytes" in summaries[0]).toBe(false);
+
+      // 3. Payload-bearing listQueuedEvidence MUST reject direct quarantine queries AND exclude
+      // quarantined & unattributed records even under includeAll: true.
+      const directQuarantineRead = await offlineQueue.listQueuedEvidence(
+        undefined,
+        undefined,
+        offlineQueue.LEGACY_QUARANTINE_ACTOR_KEY,
+      );
+      expect(directQuarantineRead).toEqual([]);
+
+      const includeAllRead = await offlineQueue.listQueuedEvidence(undefined, undefined, undefined, {
+        includeAll: true,
+      });
+      expect(includeAllRead.map(r => r.id)).toEqual(["v2-owned-by-B"]);
     } finally {
       (globalThis as unknown as { indexedDB: unknown }).indexedDB = origIdb;
       (globalThis as unknown as { IDBKeyRange: unknown }).IDBKeyRange = origKeyRange;
+    }
+  });
+
+  it("L11R2-F02: api() throws a network TypeError (not {}) when HTTP 200 response body drops or is truncated", async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      // Case A: TCP stream drops while reading HTTP 200 response body.
+      globalThis.fetch = (async () => ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          throw new TypeError("network stream interrupted after headers");
+        },
+      })) as unknown as typeof fetch;
+
+      await expect(api("/evidence", { method: "POST", body: { test: 1 }, key: "ev-reg:test-1" })).rejects.toThrow(
+        TypeError,
+      );
+
+      // Case B: HTTP 200 body truncated mid-JSON.
+      globalThis.fetch = (async () => ({
+        ok: true,
+        status: 200,
+        text: async () => '{"evidenceId":"abc',
+      })) as unknown as typeof fetch;
+
+      await expect(api("/evidence", { method: "POST", body: { test: 1 }, key: "ev-reg:test-2" })).rejects.toThrow(
+        TypeError,
+      );
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 
@@ -156,7 +236,7 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
     expect(commands[commands.length - 1]).toBe("ROLLBACK");
   });
 
-  it("L11R2-F04: startEmbeddedPostgresWithRetry retries bind conflicts and cleans up failed attempt directories", async () => {
+  it("L11R2-F04: startEmbeddedPostgresWithRetry retries undefined early-exit rejections (real embedded-postgres bind race) and cleans up failed dirs", async () => {
     const root = mkdtempSync(join(tmpdir(), "laundry-f04-retry-"));
     tempDirs.push(root);
     const baseDataDir = join(root, "pgdata");
@@ -170,7 +250,7 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
       maxAttempts: 3,
       cleanupDelayMs: 10,
       pickPort: async attempt => ports[attempt] ?? (await pickEphemeralPort()),
-      createInstance: (port, databaseDir) => {
+      createInstance: (port, databaseDir, onDiagnostic) => {
         seenDirs.push(databaseDir);
         return {
           async initialise() {
@@ -178,7 +258,9 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
           },
           async start() {
             if (port === 55901) {
-              throw new Error("pg_ctl: could not bind IPv4 address 127.0.0.1: EADDRINUSE");
+              onDiagnostic("FATAL: could not create listen socket for 127.0.0.1:55901");
+              // Real embedded-postgres rejects with `undefined` when child exits early.
+              throw undefined;
             }
           },
           async stop() {
@@ -196,17 +278,19 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
     expect(existsSync(seenDirs[1])).toBe(true);
   });
 
-  it("L11R2-F04: forced startup failure cleans up temp directory and invokes stop without leaking", async () => {
+  it("L11R2-F04: forced startup failure surfaces stop() cleanup warnings and leaves no leaked temp directory", async () => {
     const root = mkdtempSync(join(tmpdir(), "laundry-f04-fail-"));
     tempDirs.push(root);
     const baseDataDir = join(root, "pgdata");
 
     let stopCalled = 0;
+    const warnings: string[] = [];
     await expect(
       startEmbeddedPostgresWithRetry({
         baseDataDir,
         maxAttempts: 2,
         cleanupDelayMs: 10,
+        onCleanupWarning: w => warnings.push(w),
         pickPort: async () => pickEphemeralPort(),
         createInstance: (_port, databaseDir) => ({
           async initialise() {
@@ -217,21 +301,29 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
           },
           async stop() {
             stopCalled += 1;
+            throw new Error("simulated stop failure");
           },
         }),
       }),
-    ).rejects.toThrow("simulated fatal startup failure");
+    ).rejects.toThrow("simulated stop failure");
 
     expect(stopCalled).toBe(1);
+    expect(warnings.some(w => w.includes("simulated stop failure"))).toBe(true);
     expect(readdirSync(root)).toEqual([]);
+  });
+
+  it("L11R2-F04/security: redactDatabaseCredentials strips embedded passwords from postgres URLs", () => {
+    const redacted = redactDatabaseCredentials(
+      "Command failed: pg_dump postgres://laundry:super_secret_pw@127.0.0.1:5432/laundry_test",
+    );
+    expect(redacted).not.toContain("super_secret_pw");
+    expect(redacted).toContain("postgres://laundry:***@127.0.0.1:5432/laundry_test");
   });
 
   it("L11R2-F05: verifyJournalLines rejects reciprocal equal-value cross-tenant account swaps", async () => {
     const orgA = "org-a";
     const orgB = "org-b";
 
-    // Reciprocal equal-value swap: Org A journal posts to Org B's accounts, Org B posts to Org A's accounts.
-    // Global totals and per-org account-code totals would look balanced without account_organization_id verification.
     const makeSwappedClient = (journalOrg: string, foreignAccountOrg: string) => ({
       query: async () => ({
         rows: [
@@ -267,7 +359,6 @@ describe("Wave 11.1 independent re-audit negative controls (L11R2-F01..F05)", ()
       verifyJournalLines(makeSwappedClient(orgB, orgA) as never, orgB, "revenue_recognition", `order-${orgB}`, 10000),
     ).rejects.toThrow("Journal line mismatch");
 
-    // Matching same-organization account_organization_id passes cleanly.
     const validClient = makeSwappedClient(orgA, orgA);
     await expect(
       verifyJournalLines(validClient as never, orgA, "revenue_recognition", `order-${orgA}`, 10000),

@@ -217,23 +217,72 @@ export type EmbeddedPostgresHandle = {
   stop(): Promise<void>;
 };
 
-async function removeDirWithRetry(dir: string, attempts = 5, delayMs = 250): Promise<void> {
+export function redactDatabaseCredentials(text: string): string {
+  return text.replace(/(postgres(?:ql)?:\/\/[^:/@\s]+:)[^@\s]+@/gi, "$1***@");
+}
+
+function buildPgToolConnectionArgsAndEnv(connectionUrl: string): { args: string[]; env: NodeJS.ProcessEnv } {
+  const parsed = new URL(connectionUrl);
+  const args: string[] = [];
+  if (parsed.hostname) args.push("-h", parsed.hostname);
+  if (parsed.port) args.push("-p", parsed.port);
+  if (parsed.username) args.push("-U", decodeURIComponent(parsed.username));
+  const dbName = parsed.pathname.replace(/^\/+/, "");
+  if (dbName) args.push("-d", decodeURIComponent(dbName));
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (parsed.password) {
+    env.PGPASSWORD = decodeURIComponent(parsed.password);
+  }
+  const sslMode = parsed.searchParams.get("sslmode");
+  if (sslMode) {
+    env.PGSSLMODE = sslMode;
+  }
+  return { args, env };
+}
+
+function runPgToolSafely(bin: string, toolArgs: string[], connectionUrl: string): void {
+  const { args: connArgs, env } = buildPgToolConnectionArgsAndEnv(connectionUrl);
+  try {
+    execFileSync(bin, [...toolArgs, ...connArgs], { stdio: "pipe", env });
+  } catch (err) {
+    const e = err as { status?: number | null; stderr?: Buffer | string; message?: string };
+    const stderr =
+      typeof e.stderr === "string"
+        ? e.stderr
+        : Buffer.isBuffer(e.stderr)
+          ? e.stderr.toString("utf8")
+          : "";
+    const safeMsg = redactDatabaseCredentials(stderr.trim() || e.message || `${bin} failed`);
+    throw new Error(`${bin} exited with status ${e.status ?? "unknown"}: ${safeMsg}`);
+  }
+}
+
+async function removeDirWithRetry(dir: string, attempts = 5, delayMs = 250): Promise<Error | null> {
+  let lastError: unknown = null;
   for (let i = 0; i < attempts; i += 1) {
     try {
       if (existsSync(dir)) {
         rmSync(dir, { recursive: true, force: true });
       }
-      return;
-    } catch {
-      if (i === attempts - 1) return;
+      return null;
+    } catch (err) {
+      lastError = err;
+      if (i === attempts - 1) break;
       await new Promise(resolveTimer => setTimeout(resolveTimer, delayMs));
     }
   }
+  if (!existsSync(dir)) return null;
+  return lastError instanceof Error
+    ? lastError
+    : new Error(`Failed to remove directory ${dir}: ${String(lastError)}`);
 }
 
-function isRetryableEmbeddedStartError(err: unknown): boolean {
-  const msg = err instanceof Error ? `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}` : String(err);
-  const lower = msg.toLowerCase();
+function isRetryableEmbeddedStartError(err: unknown, capturedDiagnostics: string[] = []): boolean {
+  // `embedded-postgres` can reject with `undefined`/`null` when the child exits before readiness
+  // (e.g. concurrent TCP port bind race). Treat early-exit undefined/null rejections as retryable.
+  if (err === undefined || err === null) return true;
+  const errMsg = err instanceof Error ? `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}` : String(err);
+  const lower = `${errMsg} ${capturedDiagnostics.join(" ")}`.toLowerCase();
   return (
     lower.includes("eaddrinuse") ||
     lower.includes("address already in use") ||
@@ -254,14 +303,16 @@ export async function startEmbeddedPostgresWithRetry(options: {
   preferredPort?: number;
   maxAttempts?: number;
   pickPort?: (attempt: number, preferredPort?: number) => Promise<number>;
-  createInstance?: (port: number, databaseDir: string) => EmbeddedPostgresHandle;
+  createInstance?: (port: number, databaseDir: string, onDiagnostic: (msg: string) => void) => EmbeddedPostgresHandle;
   cleanupDelayMs?: number;
+  onCleanupWarning?: (warning: string) => void;
 }): Promise<{ server: EmbeddedPostgresHandle; port: number; dataDir: string; attempts: number }> {
   const maxAttempts = options.maxAttempts ?? 5;
   const pickPortFn = options.pickPort ?? ((attempt, pref) => resolveAvailablePort(attempt === 0 ? pref : undefined));
+  const warnFn = options.onCleanupWarning ?? (msg => console.warn(msg));
   const createInstanceFn =
     options.createInstance ??
-    ((port, databaseDir) =>
+    ((port, databaseDir, onDiagnostic) =>
       new EmbeddedPostgres({
         databaseDir,
         user: "postgres",
@@ -270,34 +321,63 @@ export async function startEmbeddedPostgresWithRetry(options: {
         persistent: false,
         initdbFlags: ["--encoding=UTF8", "--locale=C"],
         onLog: () => undefined,
-        onError: message => console.error(String(message)),
+        onError: message => {
+          const text = String(message);
+          onDiagnostic(text);
+          console.error(text);
+        },
       }));
 
   let lastError: unknown;
+  let lastDiagnostics: string[] = [];
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const port = await pickPortFn(attempt, options.preferredPort);
     const attemptDir = `${options.baseDataDir}-a${attempt}-${randomBytes(2).toString("hex")}`;
+    const capturedDiagnostics: string[] = [];
     let instance: EmbeddedPostgresHandle | undefined;
     try {
       if (existsSync(attemptDir)) {
         rmSync(attemptDir, { recursive: true, force: true });
       }
-      instance = createInstanceFn(port, attemptDir);
+      instance = createInstanceFn(port, attemptDir, msg => capturedDiagnostics.push(msg));
       await instance.initialise();
       await instance.start();
       return { server: instance, port, dataDir: attemptDir, attempts: attempt + 1 };
     } catch (err) {
       lastError = err;
+      lastDiagnostics = capturedDiagnostics;
+      const cleanupErrors: string[] = [];
       if (instance) {
-        await instance.stop().catch(() => undefined);
+        try {
+          await instance.stop();
+        } catch (stopErr) {
+          cleanupErrors.push(`stop() failed: ${stopErr instanceof Error ? stopErr.message : String(stopErr)}`);
+        }
       }
-      await removeDirWithRetry(attemptDir, 5, options.cleanupDelayMs ?? 250);
-      if (attempt === maxAttempts - 1 || !isRetryableEmbeddedStartError(err)) {
-        throw err;
+      const rmErr = await removeDirWithRetry(attemptDir, 5, options.cleanupDelayMs ?? 250);
+      if (rmErr) {
+        cleanupErrors.push(`rmSync(${attemptDir}) failed: ${rmErr.message}`);
+      }
+      if (cleanupErrors.length > 0) {
+        warnFn(`drill-0031: embedded startup cleanup warning (attempt ${attempt + 1}): ${cleanupErrors.join("; ")}`);
+      }
+      if (attempt === maxAttempts - 1 || !isRetryableEmbeddedStartError(err, capturedDiagnostics)) {
+        const baseMsg =
+          err instanceof Error
+            ? err.message
+            : err === undefined || err === null
+              ? `EmbeddedPostgres startup rejected with ${String(err)}${capturedDiagnostics.length ? ` (${capturedDiagnostics.join(" | ")})` : ""}`
+              : String(err);
+        const suffix = cleanupErrors.length > 0 ? ` [cleanup errors: ${cleanupErrors.join("; ")}]` : "";
+        throw new Error(`${baseMsg}${suffix}`);
       }
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Failed to start EmbeddedPostgres"));
+  const finalMsg =
+    lastError instanceof Error
+      ? lastError.message
+      : `Failed to start EmbeddedPostgres${lastDiagnostics.length ? `: ${lastDiagnostics.join(" | ")}` : ""}`;
+  throw new Error(finalMsg);
 }
 
 function collectSourceIdentity() {
@@ -308,9 +388,16 @@ function collectSourceIdentity() {
       return null;
     }
   };
+  const gitHeadSha = tryGit(["rev-parse", "HEAD"]);
+  const gitTreeSha = tryGit(["rev-parse", "HEAD^{tree}"]);
+  const prHeadSha = process.env.PR_HEAD_SHA?.trim() || null;
+  const prHeadTree = process.env.PR_HEAD_TREE?.trim() || null;
   return {
-    gitHeadSha: tryGit(["rev-parse", "HEAD"]),
-    gitTreeSha: tryGit(["rev-parse", "HEAD^{tree}"]),
+    gitHeadSha,
+    gitTreeSha,
+    prHeadSha,
+    prHeadTree,
+    checkoutTreeEqualsPrHeadTree: prHeadTree && gitTreeSha ? prHeadTree === gitTreeSha : null,
     githubRunId: process.env.GITHUB_RUN_ID ?? null,
     githubRunAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
     githubRef: process.env.GITHUB_REF ?? null,
@@ -1120,9 +1207,7 @@ async function main() {
     const pre0031TriggerSchema = await captureTriggerSchemaSnapshot(sourceUrl);
 
     if (hasPgDumpRestore) {
-      execFileSync(pgDumpBin!, ["-Fc", "--no-owner", "--no-privileges", "-f", dumpFile, sourceUrl], {
-        stdio: "pipe",
-      });
+      runPgToolSafely(pgDumpBin!, ["-Fc", "--no-owner", "--no-privileges", "-f", dumpFile], sourceUrl);
     } else {
       console.warn("drill-0031: pg_dump/pg_restore not on PATH; falling back to local TEMPLATE clone (disallowed in CI)");
       const cloneAdmin = new Client({ connectionString: adminUrl });
@@ -1315,10 +1400,10 @@ async function main() {
           await restoreAdmin.end();
         }
       }
-      execFileSync(
+      runPgToolSafely(
         pgRestoreBin!,
-        ["--single-transaction", "--exit-on-error", "--no-owner", "--no-privileges", "-d", restoredUrl, dumpFile],
-        { stdio: "pipe" },
+        ["--single-transaction", "--exit-on-error", "--no-owner", "--no-privileges", dumpFile],
+        restoredUrl,
       );
     }
 
@@ -1505,10 +1590,17 @@ async function main() {
       await cleanup.end().catch(() => undefined);
     }
     if (server) {
-      await server.stop().catch(() => undefined);
+      try {
+        await server.stop();
+      } catch (stopErr) {
+        console.warn("drill-0031: embedded server stop warning:", redactDatabaseCredentials(String(stopErr)));
+      }
     }
     if (activeDataDir) {
-      await removeDirWithRetry(activeDataDir, 5, 1_000);
+      const rmErr = await removeDirWithRetry(activeDataDir, 5, 1_000);
+      if (rmErr) {
+        console.warn("drill-0031: embedded dataDir cleanup warning:", rmErr.message);
+      }
     }
     if (failed) process.exitCode = 1;
   }
@@ -1523,7 +1615,8 @@ if (isDirectExecution) {
       process.exit(0);
     })
     .catch(error => {
-      console.error("UPGRADE_0030_TO_0031_DRILL_FAIL:", error);
+      const safeMessage = redactDatabaseCredentials(error instanceof Error ? error.stack ?? error.message : String(error));
+      console.error("UPGRADE_0030_TO_0031_DRILL_FAIL:", safeMessage);
       process.exit(1);
     });
 }
