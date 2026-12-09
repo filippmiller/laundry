@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Historical design contract — not the live API reference.**
-> The implemented Fastify API in [`src/api/server.ts`](../src/api/server.ts) mounts **140 routes** under `/api/v1` and generates the authoritative machine-readable contract at `GET /api/v1/openapi.json` (plus error codes in [`src/core/errors.ts`](../src/core/errors.ts)). Several early design paths below (e.g. `/orders/:id/slot-change-quotes`, `/orders/:id/slot-changes`, `/courier/handoffs`, `/dispatch/routes/:id/reassign`) were superseded or renamed during implementation (for example `/orders/:id/reschedule`, `/partner/receipts`, `/dispatch/pickups/assign`, `/dispatch/deliveries/assign`). Do not treat this draft as exhaustive or normative for current endpoints.
+> The implemented Fastify API in [`src/api/server.ts`](../src/api/server.ts) mounts **140 routes** under `/api/v1` and generates the authoritative machine-readable contract at `GET /api/v1/openapi.json` (plus error codes in [`src/core/errors.ts`](../src/core/errors.ts)). Several early design paths below (e.g. `/orders/:id/slot-change-quotes`, `/orders/:id/slot-changes`, `/courier/handoffs`, `/dispatch/routes/:id/reassign`) were superseded or renamed during implementation (for example `/orders/:id/reschedule`, `/partner/receipts`, `/dispatch/pickups/assign`, `/dispatch/deliveries`). Do not treat this draft as exhaustive or normative for current endpoints.
 
 Status: historical pre-implementation design draft. Base `/api/v1`; JSON; RUB amounts integer kopeks; UTC ISO timestamps. Live OpenAPI 3.1 and Zod schemas are served directly from `src/api/server.ts`.
 

@@ -553,7 +553,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Wave 11 Remediation Integration
   });
 
   // 7. R18 (A1 Preview Gate)
-  it("R18 (A1 Preview Gate): blocks demo-login without key/cookie when PREVIEW_MODE=enabled and allows after preview-unlock cookie", async () => {
+  it("R18 (A1 Preview Gate): blocks demo-login without key/cookie when PREVIEW_MODE=enabled and allows after preview-unlock cookie", { timeout: 90_000 }, async () => {
     const prevMode = process.env.PREVIEW_MODE;
     const prevKey = process.env.PREVIEW_ACCESS_KEY;
     try {

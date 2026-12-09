@@ -131,8 +131,9 @@ function idempotencyKey(ctx: Ctx) {
 
 /**
  * Parses optimistic-concurrency version expectations from either the HTTP `If-Match` header
- * (accepts `"3"`, `W/"3"`, or `3`) or the JSON body (`expectedVersion` / `expected_version`).
- * Rejects malformed headers and disagreements between header and body.
+ * (accepts `*`, `"3"`, or `3`; rejects weak ETags per RFC 9110 strong comparison) or the JSON
+ * body (`expectedVersion` / `expected_version`). Rejects malformed headers and disagreements
+ * between header and body.
  */
 function parseExpectedVersion(
   req: FastifyRequest,
@@ -145,15 +146,17 @@ function parseExpectedVersion(
       throw new AppError("VALIDATION_ERROR", "INVALID_IF_MATCH");
     }
     const trimmed = rawIfMatch.trim();
-    const match = /^(?:W\/"([1-9]\d*)"|"([1-9]\d*)"|([1-9]\d*))$/.exec(trimmed);
-    if (!match) {
-      throw new AppError("VALIDATION_ERROR", "INVALID_IF_MATCH");
+    if (trimmed !== "*") {
+      const match = /^(?:"([1-9]\d*)"|([1-9]\d*))$/.exec(trimmed);
+      if (!match) {
+        throw new AppError("VALIDATION_ERROR", "INVALID_IF_MATCH");
+      }
+      const parsed = Number(match[1] ?? match[2]);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new AppError("VALIDATION_ERROR", "INVALID_IF_MATCH");
+      }
+      headerVersion = parsed;
     }
-    const parsed = Number(match[1] ?? match[2] ?? match[3]);
-    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-      throw new AppError("VALIDATION_ERROR", "INVALID_IF_MATCH");
-    }
-    headerVersion = parsed;
   }
 
   if (

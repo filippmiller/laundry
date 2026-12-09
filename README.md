@@ -11,8 +11,8 @@
 | База данных и миграции | **86 таблиц** в **15 файлах схемы**, **32 SQL-миграции (`0000`–`0031`)** |
 | HTTP API | **140 маршрутов** под `/api/v1` + OpenAPI 3.1 (`GET /api/v1/openapi.json`) |
 | Трекинг задач (Beads) | Актуальный статус в `bd list --status=open` (включая 3 решения владельца: `lnd-9l7`, `lnd-5me`, `lnd-8ev`) |
-| Полный аудит и отчёты | База `2d362ff` ([`docs/audits/full-audit-2026-12-06/09_final-report.md`](docs/audits/full-audit-2026-12-06/09_final-report.md)); исторический отчёт PR #3 — [`docs/reports/PR3_INDEPENDENT_REVIEW.md`](docs/reports/PR3_INDEPENDENT_REVIEW.md) |
-| Тестовое покрытие (repo) | **92+ тестовых файла** (`test/`), CI `.github/workflows/ci.yml` (`quality` + `smoke` на PostgreSQL 16) |
+| Полный аудит и отчёты | База `2d362ff` (исторический аудит `LND-FULL-2026-12-06`); исторический отчёт PR #3 — [`docs/reports/PR3_INDEPENDENT_REVIEW.md`](docs/reports/PR3_INDEPENDENT_REVIEW.md) |
+| Тестовое покрытие (repo) | **94 тестовых файла** (`test/`), CI `.github/workflows/ci.yml` (`quality` + `smoke` на PostgreSQL 16) |
 | Исторические реестры PR #3 | [`docs/coverage/PR3_SCENARIO_STATUS.json`](docs/coverage/PR3_SCENARIO_STATUS.json) (исторический срез PR #3; не заменяет проверки текущего `main`) |
 | Веб-интерфейс и доступность | `apps/web` SPA (React 19, WCAG 2.2 AA, lazy code-splitting рабочих мест), проверки mobile/tablet/print и Wave 7/8/9 |
 | Браузерный E2E smoke | `scripts/smoke-e2e.mjs` + `scripts/verify-wave9-mounted.mjs` в CI (`smoke` job) |
@@ -30,7 +30,7 @@
 - Поддержка: обращения клиента по заказу, ответы поддержки, закрытие; отзывы по завершённым заказам, лайки и модерация с аудитом; приватный экспорт данных.
 - Администрирование: участники и роли с аудитом и защитой последнего активного администратора, отзыв сессий, журнал аудита и очередь антифрод-сигналов (только просмотр).
 - Fastify API (**140 маршрутов**) с Zod-валидацией и генерируемым OpenAPI 3.1 (проверено на синхронность с фронтендом); `apps/web` React SPA с ленивой загрузкой рабочих мест клиента, курьера, прачечной, диспетчера, поддержки, финансов и администрирования.
-- **92+ тестовых файла** (`unit` + PostgreSQL + HTTP API + межролевые, security и web-сценарии), браузерный smoke-тест (`scripts/smoke-e2e.mjs`), визуальная проверка mobile/tablet/print (`scripts/verify-mobile-ui.mjs`) и CI-конвейер (`.github/workflows/ci.yml`).
+- **94 тестовых файла** (`unit` + PostgreSQL + HTTP API + межролевые, security и web-сценарии), браузерный smoke-тест (`scripts/smoke-e2e.mjs`), визуальная проверка mobile/tablet/print (`scripts/verify-mobile-ui.mjs`) и CI-конвейер (`.github/workflows/ci.yml`).
 - Денежные разрезы: дебиторка клиентов, кредиторка прачечных (с учётом только `approved`/`paid` выплат), вклад до затрат курьера и экспозиции — `GET /finance/analytics`, `GET /finance/overview`, `GET /customer/finance`.
 - Иконографическая сдача и приёмка (`shared/garment-taxonomy.ts`, `apps/web/src/components/GarmentPicker.tsx`), автопредложение доплаты по весу (`src/services/weight-variance.ts`), хронометраж (`GET /ops/chronometry`), повтор заказа (`GET /orders/:id/repeat`) и сигнал оттока (`GET /ops/churn`).
 

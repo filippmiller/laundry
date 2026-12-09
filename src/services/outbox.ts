@@ -170,6 +170,10 @@ export async function processOutbox(
   const backoffCapMs = input.backoffCapMs ?? OUTBOX_BACKOFF_CAP_MS;
   const leaseTimeoutMs = input.leaseTimeoutMs ?? OUTBOX_LEASE_MS;
   const staleBefore = new Date(now.getTime() - leaseTimeoutMs);
+  const nowExpr = input.now ? sql`${now}` : sql`NOW()`;
+  const staleBeforeExpr = input.now
+    ? sql`${staleBefore}`
+    : sql`NOW() - (${leaseTimeoutMs} * interval '1 millisecond')`;
   const deliver = input.deliver ?? defaultDeliver;
   const orgFilter = input.organizationId ? sql`AND organization_id = ${input.organizationId}` : sql``;
 
@@ -180,7 +184,7 @@ export async function processOutbox(
              delivery_status = 'dead_letter',
              error = COALESCE(error, 'STALE_LEASE_EXHAUSTED')
        WHERE state = 'processing'
-         AND available_at <= ${staleBefore}
+         AND available_at <= ${staleBeforeExpr}
          AND attempts >= ${maxAttempts}
          ${orgFilter}
        RETURNING id
@@ -189,15 +193,15 @@ export async function processOutbox(
       UPDATE outbox_events
          SET state = 'processing',
              attempts = attempts + 1,
-             available_at = ${now}
+             available_at = ${nowExpr}
       WHERE id IN (
         SELECT id FROM outbox_events
         WHERE attempts < ${maxAttempts}
           AND (
-            (state = 'pending' AND available_at <= ${now})
+            (state = 'pending' AND available_at <= ${nowExpr})
             OR (
               state = 'processing'
-              AND available_at <= ${staleBefore}
+              AND available_at <= ${staleBeforeExpr}
             )
           )
           ${orgFilter}

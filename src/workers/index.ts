@@ -27,6 +27,8 @@ export interface WorkerHeartbeat {
   lastSuccessAt: string | null;
   /** The summary of that last successful cycle (counts of what it processed). */
   lastSuccessSummary: WorkerCycleSummary | null;
+  /** Number of per-org errors observed during the last completed cycle. */
+  lastOrgErrors: number;
   /** ISO timestamp of the last failed cycle, or null when no cycle has ever failed. */
   lastFailureAt: string | null;
   /** Message of the last failure, kept for the operator reading the file. */
@@ -63,6 +65,7 @@ export function buildHeartbeat(summary: WorkerCycleSummary, now: Date = new Date
   return {
     lastSuccessAt: at,
     lastSuccessSummary: summary,
+    lastOrgErrors: summary.orgErrors ?? 0,
     lastFailureAt: null,
     lastFailureMessage: null,
     updatedAt: at,
@@ -85,6 +88,7 @@ export function markCycleFailure(
   return {
     lastSuccessAt: previous?.lastSuccessAt ?? null,
     lastSuccessSummary: previous?.lastSuccessSummary ?? null,
+    lastOrgErrors: previous?.lastOrgErrors ?? 0,
     lastFailureAt: at,
     lastFailureMessage: error instanceof Error ? error.message : String(error),
     updatedAt: at,
@@ -138,8 +142,10 @@ export function recordCycleFailure(
 }
 
 /**
- * Records the outcome of a finished cycle: if any per-org or global stage errored, records a
- * failure without renewing `lastSuccessAt` so persistent errors are never masked as healthy.
+ * Records the outcome of a finished cycle: if any global stage errored, records a failure without
+ * renewing `lastSuccessAt` so global stage errors are never masked as healthy. Per-org errors are
+ * recorded in `lastOrgErrors` and logged, while still renewing `lastSuccessAt` so one failing
+ * tenant cannot block deploys.
  */
 export function recordCycleOutcome(
   summary: WorkerCycleSummary,
@@ -148,7 +154,7 @@ export function recordCycleOutcome(
 ): { ok: true; heartbeat: WorkerHeartbeat } | { ok: false; error: Error; heartbeat: WorkerHeartbeat } {
   const orgErrors = summary.orgErrors ?? 0;
   const globalStageErrors = summary.globalStageErrors ?? 0;
-  if (orgErrors > 0 || globalStageErrors > 0) {
+  if (globalStageErrors > 0) {
     const error = new Error(
       `worker cycle completed with ${orgErrors} org error(s) and ${globalStageErrors} global stage error(s)`,
     );
@@ -157,6 +163,11 @@ export function recordCycleOutcome(
       error,
       heartbeat: recordCycleFailure(error, now, filePath),
     };
+  }
+  if (orgErrors > 0) {
+    console.error(
+      `worker cycle completed with ${orgErrors} org error(s); renewing heartbeat because global stages succeeded`,
+    );
   }
   return {
     ok: true,

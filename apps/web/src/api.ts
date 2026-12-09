@@ -15,14 +15,15 @@ export class ApiError extends Error {
 
 export async function api<T>(
   path: string,
-  options: { method?: string; body?: unknown; key?: string; headers?: Record<string, string>; signal?: AbortSignal } = {},
+  options: { method?: string; body?: unknown; key?: string; idempotencyKey?: string; headers?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<T> {
   const method = (options.method ?? "GET").toUpperCase();
   const headers: Record<string, string> = { ...(options.headers ?? {}) };
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   // Auto-attach idempotency key on mutating calls unless explicitly suppressed.
-  if (options.key) {
-    headers["Idempotency-Key"] = options.key;
+  const idemKey = options.key ?? options.idempotencyKey;
+  if (idemKey) {
+    headers["Idempotency-Key"] = idemKey;
   } else if (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") {
     headers["Idempotency-Key"] = newKey();
   }

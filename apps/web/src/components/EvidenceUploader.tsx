@@ -412,7 +412,7 @@ export function EvidenceUploader({
       method: "POST",
       signal,
       ...(actorHeaders ? { headers: actorHeaders } : {}),
-      ...(stableKeys?.registerKey ? { idempotencyKey: stableKeys.registerKey } : {}),
+      key: stableKeys?.registerKey,
       body: {
         ownerType: targetOwnerType,
         ownerId: targetOwnerId,
@@ -435,7 +435,7 @@ export function EvidenceUploader({
       method: "POST",
       signal,
       ...(actorHeaders ? { headers: actorHeaders } : {}),
-      ...(stableKeys?.uploadKey ? { idempotencyKey: stableKeys.uploadKey } : {}),
+      key: stableKeys?.uploadKey,
       body: {
         contentBase64,
         mimeType,

@@ -131,13 +131,25 @@ async function applyEvent(tx: Tx, eventType: string, intent: Intent) {
           .from(orders)
           .where(and(eq(orders.id, intent.orderId), eq(orders.organizationId, intent.organizationId)))
           .limit(1);
-        if (order?.lifecycleState === "closed") {
+        if (order?.lifecycleState === "cancelled") {
+          await tx.insert(refunds).values({
+            organizationId: intent.organizationId,
+            paymentIntentId: intent.id,
+            amountKopeks: intent.amountKopeks,
+            state: "pending",
+            reason: "Позднее списание после отмены заказа",
+            idempotencyKey: `cancel-late-capture:${order.id}:${intent.id}`,
+          }).onConflictDoNothing();
+        }
+        if (order?.lifecycleState === "closed" || order?.lifecycleState === "cancelled") {
           await postRevenueRecognitionJournalTx(tx, {
             organizationId: intent.organizationId,
             orderId: order.id,
             amountKopeks: intent.amountKopeks,
             sourceId: `${order.id}:${intent.id}`,
-            description: `Признание выручки по заказу ${order.id} (поздний вебхук)`,
+            description: order.lifecycleState === "cancelled"
+              ? `Признание выручки по отменённому заказу ${order.id} (поздний вебхук)`
+              : `Признание выручки по заказу ${order.id} (поздний вебхук)`,
           });
         }
       }

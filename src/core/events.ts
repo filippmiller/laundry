@@ -39,7 +39,7 @@ export async function appendEvent(
     aggregateType: input.aggregateType,
     aggregateId: input.aggregateId,
     eventType: input.eventType,
-    availableAt: input.availableAt ?? now,
+    ...(input.availableAt !== undefined ? { availableAt: input.availableAt } : {}),
     payloadJson: {
       ...input.payload,
       actorId: input.principal.userId,
