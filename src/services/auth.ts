@@ -128,7 +128,7 @@ export async function demoLogin(
   if (process.env.NODE_ENV === "production" && !previewAuthorized) {
     throw new AppError("UNAUTHORIZED", "DEMO_AUTH_DISABLED");
   }
-  if (isPreviewProfileEnabled() && previewKeyRequired()) {
+  if (previewKeyRequired()) {
     const authorized = verifyPreviewKey(input.previewKey) || verifyPreviewGrant(input.previewGrantCookie);
     if (!authorized) {
       throw new AppError("FORBIDDEN", "PREVIEW_KEY_REQUIRED");

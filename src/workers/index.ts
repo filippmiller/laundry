@@ -152,11 +152,13 @@ export function recordCycleOutcome(
   now: Date = new Date(),
   filePath: string = heartbeatFilePath(),
 ): { ok: true; heartbeat: WorkerHeartbeat } | { ok: false; error: Error; heartbeat: WorkerHeartbeat } {
+  const organizationsCount = summary.organizations ?? 0;
   const orgErrors = summary.orgErrors ?? 0;
   const globalStageErrors = summary.globalStageErrors ?? 0;
-  if (globalStageErrors > 0) {
+  const allOrgsFailed = organizationsCount > 0 && orgErrors >= organizationsCount;
+  if (globalStageErrors > 0 || allOrgsFailed) {
     const error = new Error(
-      `worker cycle completed with ${orgErrors} org error(s) and ${globalStageErrors} global stage error(s)`,
+      `worker cycle completed with ${orgErrors} org error(s) and ${globalStageErrors} global stage error(s)${allOrgsFailed ? ` (all ${organizationsCount} orgs failed)` : ""}`,
     );
     return {
       ok: false,

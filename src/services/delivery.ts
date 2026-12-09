@@ -129,7 +129,7 @@ export async function assignPickup(
     organizationId: principal.organizationId, scope: "pickup:assign", key: input.key, actorId: principal.userId,
     requestHash: hashRequest(input),
   }, async tx => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('order-dispatch:' || ${input.orderId}, 0))`);
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('order-dispatch:' || ${input.orderId.toLowerCase()}, 0))`);
     // Canonical lock order: courier_shifts (FOR SHARE) -> route_stops (FOR UPDATE) -> orders (FOR UPDATE).
     const shift = await lockCourierShiftForShare(tx, principal.organizationId, input.shiftId);
     if (!shift || shift.state !== "active") throw errors.notFound("shift");
@@ -291,7 +291,7 @@ export async function assignDelivery(
     organizationId: principal.organizationId, scope: "delivery:assign", key: input.key, actorId: principal.userId,
     requestHash: hashRequest(input),
   }, async tx => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('order-dispatch:' || ${input.orderId}, 0))`);
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('order-dispatch:' || ${input.orderId.toLowerCase()}, 0))`);
     // Canonical lock order: courier_shifts (FOR SHARE) -> route_stops (FOR UPDATE) -> orders (FOR UPDATE).
     const shift = await lockCourierShiftForShare(tx, principal.organizationId, input.shiftId);
     if (!shift || shift.state !== "active") throw errors.notFound("shift");
