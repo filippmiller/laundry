@@ -14,6 +14,7 @@ import { hashRequest, isUniqueViolation } from "../core/idempotency.js";
 import {
   PREVIEW_GRANT_COOKIE,
   demoLogin,
+  getUserIdentityProfile,
   logout,
   previewDemoLogin,
   principalFromToken,
@@ -22,20 +23,25 @@ import {
   verifyPreviewGrant,
 } from "../services/auth.js";
 import { isPreviewProfileEnabled } from "../core/preview.js";
-import { listServices, listWindows, resolveAddress } from "../services/catalog.js";
+import { listBuildings, listServices, listWindows, resolveAddress } from "../services/catalog.js";
 import { createQuote, getQuote } from "../services/quotes.js";
 import { cancelOrder, createOrder, getOrderTimeline, loadOrderView, repeatOrder, rescheduleOrder, scheduleOrder } from "../services/orders.js";
-import { checkCourierDeviceOwnership, recordIntake, registerCourierDevice, syncScanEvents } from "../services/intake.js";
 import {
-  assignOrderToPartner, completeProcessing, decideAdjustment, proposeAdjustment, receiveHandoff, recordQualityCheck, reportSealBroken,
-  returnUnprocessedOrder, startInspection, startProcessing, partnerWorkspace,
+  checkCourierDeviceOwnership, listCourierDevices, listUsableSeals, recordIntake, registerCourierDevice, syncScanEvents,
+} from "../services/intake.js";
+import {
+  assignOrderToPartner, completeProcessing, decideAdjustment, listHubCustody, proposeAdjustment, receiveHandoff,
+  recordQualityCheck, reportSealBroken, returnUnprocessedOrder, startInspection, startProcessing, partnerWorkspace,
 } from "../services/partner.js";
-import { arriveStop, assignDelivery, assignPickup, closeOrder, currentCourierStops, recordDeliveryAttempt, startStop, dispatchOverview } from "../services/delivery.js";
+import {
+  arriveStop, assignDelivery, assignPickup, closeOrder, currentCourierStops, listDriverTransportStops,
+  recordDeliveryAttempt, startStop, dispatchOverview,
+} from "../services/delivery.js";
 import { decideClaim, getClaim, listClaimsPage, openClaim, reopenClaim } from "../services/claims.js";
 import {
-  approvePartnerCreditNote, approvePartnerPayout, capturePayment, createCustomerInvoice, createPartnerInvoice,
-  createPartnerPayout, disputePartnerLine, drainOutbox, expireDueHolds, handlePaymentWebhook, listChargebacks,
-  listPartnerCreditNotes, listPartnerDisputes, listPartnerPayouts, listPartnerScopedCreditNotes,
+  approvePartnerCreditNote, approvePartnerPayout, cancelPartnerPayout, capturePayment, createCustomerInvoice,
+  createPartnerInvoice, createPartnerPayout, disputePartnerLine, drainOutbox, expireDueHolds, handlePaymentWebhook,
+  listChargebacks, listPartnerCreditNotes, listPartnerDisputes, listPartnerPayouts, listPartnerScopedCreditNotes,
   listPartnerScopedDisputes, listPartnerScopedPayouts, orderFinance, partnerAccruals, processPendingRefunds,
   refundPayment, resolvePartnerDispute, settleClaimCompensation,
 } from "../services/finance.js";
@@ -68,7 +74,7 @@ import { itemMix } from "../services/item-mix.js";
 import { chronometry } from "../services/chronometry.js";
 import { churnSignal } from "../services/churn.js";
 import { renderDocument, type DocumentKind } from "../services/documents.js";
-import { requestOtpChallenge, unlockPreviewAccess, verifyOtpChallenge } from "../services/otp.js";
+import { fakeOtpEnabled, requestOtpChallenge, unlockPreviewAccess, verifyOtpChallenge } from "../services/otp.js";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { fiscalReceipts, intakeManifests, orders, routeStops } from "../db/schema.js";
 
@@ -436,6 +442,7 @@ export function buildApp(db: Db) {
         previewEnabled: isPreviewProfileEnabled(),
         requiresPreviewKey: previewKeyRequired(),
         previewUnlocked: previewKeyRequired() ? verifyPreviewGrant(cookies?.[PREVIEW_GRANT_COOKIE]) : true,
+        otpEnabled: fakeOtpEnabled(),
       };
     },
   });
@@ -615,7 +622,14 @@ export function buildApp(db: Db) {
   });
   add({
     method: "GET", path: "/me", summary: "Current principal", tags: ["Auth"],
-    handler: ctx => ({ ...ctx.principal }),
+    handler: async ctx => {
+      const profile = await getUserIdentityProfile(db, ctx.principal.userId);
+      return {
+        ...ctx.principal,
+        displayName: profile.displayName,
+        phone: profile.phone,
+      };
+    },
   });
   add({
     method: "GET", path: "/me/privacy-export", summary: "Export signed-in user's non-internal personal data", tags: ["Auth", "Customer"],
@@ -715,6 +729,11 @@ export function buildApp(db: Db) {
       ids: ctx.body.ids,
       all: ctx.body.all,
     }),
+  });
+  add({
+    method: "GET", path: "/buildings", summary: "Active buildings and entrances for the tenant", tags: ["Customer"],
+    roles: [...ROLE_GROUPS.customer, ...ROLE_GROUPS.dispatcher],
+    handler: ctx => listBuildings(db, ctx.principal),
   });
   add({
     method: "GET", path: "/service-areas/resolve", summary: "Resolve building and city", tags: ["Customer"],
@@ -1079,6 +1098,11 @@ export function buildApp(db: Db) {
     handler: ctx => getShiftReconciliation(db, ctx.principal, ctx.params.id),
   });
   add({
+    method: "GET", path: "/courier/devices", summary: "List scanning devices bound to the courier", tags: ["Courier"],
+    roles: ["courier", "dispatcher", "platform_admin"],
+    handler: ctx => listCourierDevices(db, ctx.principal),
+  });
+  add({
     method: "GET", path: "/courier/devices/:id", summary: "Read-only check whether a scanning device is already bound to the courier", tags: ["Courier"],
     params: idSchema,
     handler: ctx => checkCourierDeviceOwnership(db, ctx.principal, ctx.params.id),
@@ -1168,7 +1192,12 @@ export function buildApp(db: Db) {
     params: idSchema,
     body: z.object({
       outcome: z.enum(["delivered", "partial", "recipient_unavailable", "wrong_recipient", "refused", "damaged"]),
-      deliveredGarmentIds: z.array(z.uuid()).optional(), recipientProof: z.record(z.string(), z.unknown()).optional(),
+      deliveredGarmentIds: z.array(z.uuid()).optional(),
+      recipientProof: z.object({
+        pin: z.string().min(1).optional(),
+        signature: z.string().min(1).optional(),
+        evidenceAssetIds: z.array(z.uuid()).min(1).optional(),
+      }).optional(),
       reason: z.string().optional(),
       expectedVersion: z.number().int().positive().optional(),
       expected_version: z.number().int().positive().optional(),
@@ -1204,6 +1233,11 @@ export function buildApp(db: Db) {
       key: z.string().optional(),
     }),
     handler: ctx => receiveHandoff(db, ctx.principal, { ...ctx.body, key: idempotencyKey(ctx) }),
+  });
+  add({
+    method: "GET", path: "/custody/seals", summary: "List available seals and scoped active-assignment seals", tags: ["Courier", "Partner", "Hub"],
+    roles: ["courier", "dispatcher", ...ROLE_GROUPS.partner, "platform_admin", "hub_worker"],
+    handler: ctx => listUsableSeals(db, ctx.principal),
   });
   add({
     method: "POST", path: "/custody/seals/broken", summary: "Report a broken seal and open an incident", tags: ["Partner", "Hub"],
@@ -1341,6 +1375,16 @@ export function buildApp(db: Db) {
   add({
     method: "GET", path: "/ops/metrics", summary: "Read-only counts for the ops console", tags: ["Admin"],
     handler: ctx => opsMetrics(db, ctx.principal),
+  });
+  add({
+    method: "GET", path: "/ops/transport/stops", summary: "Active transport stops projection without customer PII", tags: ["Ops", "Dispatch"],
+    roles: ["driver", "dispatcher", "platform_admin"],
+    handler: ctx => listDriverTransportStops(db, ctx.principal),
+  });
+  add({
+    method: "GET", path: "/ops/hub/custody", summary: "Hub custody projection without customer PII", tags: ["Ops", "Hub"],
+    roles: ["hub_worker", "dispatcher", "platform_admin"],
+    handler: ctx => listHubCustody(db, ctx.principal),
   });
   add({
     method: "POST", path: "/ops/expire-holds", summary: "Release slot holds whose TTL has expired", tags: ["Admin"],
@@ -1579,7 +1623,12 @@ export function buildApp(db: Db) {
   add({
     method: "POST", path: "/claims/:id/decision", summary: "Approve or deny a claim", tags: ["Support"],
     params: idSchema,
-    body: z.object({ outcome: z.enum(["resolved", "denied_with_reason"]), rationale: z.string().min(10), key: z.string().optional() }),
+    body: z.object({
+      outcome: z.enum(["resolved", "denied_with_reason"]),
+      rationale: z.string().min(10),
+      releaseLegalHold: z.boolean().optional(),
+      key: z.string().optional(),
+    }),
     handler: ctx => decideClaim(db, ctx.principal, { claimId: ctx.params.id, ...ctx.body, key: idempotencyKey(ctx) }),
   });
   add({
@@ -1816,6 +1865,17 @@ export function buildApp(db: Db) {
     handler: ctx => approvePartnerPayout(db, ctx.principal, {
       payoutId: ctx.params.id,
       key: ctx.body.key ?? idempotencyKey(ctx),
+    }),
+  });
+  add({
+    method: "POST", path: "/finance/partner-payouts/:id/cancel", summary: "Cancel a scheduled partner payout", tags: ["Finance"],
+    params: idSchema,
+    roles: ["platform_finance", "platform_admin"],
+    body: z.object({ reason: z.string().min(3).max(500), key: z.string().min(1).optional() }),
+    handler: ctx => cancelPartnerPayout(db, ctx.principal, {
+      payoutId: ctx.params.id,
+      reason: ctx.body.reason,
+      idempotencyKey: ctx.body.key ?? idempotencyKey(ctx),
     }),
   });
   add({

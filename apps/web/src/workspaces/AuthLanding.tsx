@@ -15,12 +15,18 @@ import {
 import { ApiError, api, dt, type DemoConfig } from "../api";
 import { Badge } from "../components/ui/Badge";
 import { formatError, ORDER_STATE_LABELS, ROLE_LABELS, stateLabel } from "../labels";
+import type { Me } from "../types";
 
-export type Me = { userId: string; organizationId: string; roles: string[]; sessionId?: string };
+export type { Me };
 
 type Props = {
   demo: DemoConfig | null;
-  previewConfig: { previewEnabled: boolean; requiresPreviewKey: boolean; previewUnlocked?: boolean };
+  previewConfig: {
+    previewEnabled: boolean;
+    requiresPreviewKey: boolean;
+    previewUnlocked?: boolean;
+    otpEnabled?: boolean;
+  };
   onAuthenticated: (me: Me, roleHint?: string) => void;
   notify: (n: { kind: "ok" | "error"; text: string } | null) => void;
 };
@@ -30,6 +36,7 @@ type AuthTab = "demo" | "otp" | "track";
 type TrackResponse = {
   publicNumber?: string;
   state: string;
+  paymentState?: string | null;
   updatedAt: string;
 };
 
@@ -58,18 +65,23 @@ const FORM_STACK_STYLE = {
 
 export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Props) {
   const baseId = useId();
+  const otpEnabled = previewConfig.otpEnabled ?? !previewConfig.previewEnabled;
   const [activeTab, setActiveTab] = useState<AuthTab>(() =>
-    previewConfig.previewEnabled ? "demo" : "otp",
+    previewConfig.previewEnabled ? "demo" : otpEnabled ? "otp" : "track",
   );
   const userPickedTabRef = useRef(false);
 
   useEffect(() => {
+    if (activeTab === "otp" && !otpEnabled) {
+      setActiveTab(previewConfig.previewEnabled ? "demo" : "track");
+      return;
+    }
     if (previewConfig.previewEnabled && !userPickedTabRef.current) {
       setActiveTab("demo");
     } else if (!previewConfig.previewEnabled && activeTab === "demo") {
-      setActiveTab("otp");
+      setActiveTab(otpEnabled ? "otp" : "track");
     }
-  }, [previewConfig.previewEnabled, activeTab]);
+  }, [previewConfig.previewEnabled, otpEnabled, activeTab]);
 
   // Demo login state
   const defaultDemoUser = useMemo(
@@ -152,12 +164,13 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
 
   const tabs: Array<{ id: AuthTab; label: string; disabled?: boolean }> = [
     { id: "demo", label: "Вход в демо", disabled: !previewConfig.previewEnabled },
-    { id: "otp", label: "Вход по телефону (OTP)" },
+    ...(otpEnabled ? [{ id: "otp" as const, label: "Вход по телефону (OTP)" }] : []),
     { id: "track", label: "Отследить заказ" },
   ];
 
   const selectTab = (tabId: AuthTab) => {
     if (tabId === "demo" && !previewConfig.previewEnabled) return;
+    if (tabId === "otp" && !otpEnabled) return;
     userPickedTabRef.current = true;
     setActiveTab(tabId);
     notify(null);
@@ -505,15 +518,21 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
                 <label htmlFor={demoRoleId}>Роль в системе</label>
                 <select
                   id={demoRoleId}
+                  className="select"
                   value={demoRole}
                   onChange={(e) => {
                     const nextRole = e.target.value;
                     demoTouchedRef.current = true;
                     setDemoRole(nextRole);
                     const matched = demo?.demoUsers?.find((u) => u.role === nextRole);
-                    if (matched) setDemoPhone(matched.phone);
+                    const trimmedPhone = demoPhone.trim();
+                    const isEmptyOrDemo =
+                      trimmedPhone === "" ||
+                      Boolean(demo?.demoUsers?.some((u) => u.phone === trimmedPhone));
+                    if (matched && isEmptyOrDemo) {
+                      setDemoPhone(matched.phone);
+                    }
                   }}
-                  style={INPUT_STYLE}
                 >
                   {roleOptions.map(([roleKey, roleLabel]) => (
                     <option key={roleKey} value={roleKey}>
@@ -564,7 +583,7 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
           </div>
         )}
 
-        {activeTab === "otp" && (
+        {activeTab === "otp" && otpEnabled && (
           <div
             id={`${baseId}-tabpanel-otp`}
             role="tabpanel"
@@ -724,7 +743,12 @@ export function AuthLanding({ demo, previewConfig, onAuthenticated, notify }: Pr
                   <span className="mono u-fwt-700">
                     {trackResult.publicNumber ?? trackNumber.trim()}
                   </span>
-                  <Badge tone="info">{stateLabel(ORDER_STATE_LABELS, trackResult.state)}</Badge>
+                  <div className="row row--tight">
+                    <Badge tone="info">{stateLabel(ORDER_STATE_LABELS, trackResult.state)}</Badge>
+                    {trackResult.paymentState === "paid" ? (
+                      <Badge tone="ok">Оплачен</Badge>
+                    ) : null}
+                  </div>
                 </div>
                 <div className="muted u-fsz-0-875rem">
                   Обновлено: <span className="mono">{dt(trackResult.updatedAt)}</span>

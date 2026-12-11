@@ -445,13 +445,16 @@ type PartnerBalance = {
 
 type PartnerAccruals = {
   partnerId: string;
+  partnerName?: string | null;
   balance?: PartnerBalance;
+  totalKopeks?: number;
   estimatedTotalKopeks?: number;
   payableKopeks?: number;
   disputedKopeks?: number;
   accruals?: unknown;
   invoices?: Array<{
     id: string;
+    number?: string;
     state: string;
     totalKopeks: number;
     lines: PartnerAccrualLine[];
@@ -478,6 +481,7 @@ type PartnerCreditNoteItem = {
 type AccrualRow = {
   id: string;
   invoiceId: string;
+  invoiceNumber?: string;
   description: string;
   amountKopeks: number;
   status: string;
@@ -507,12 +511,12 @@ function readPartnerBalance(response: PartnerAccruals | null): PartnerBalance {
   const raw = response.balance ?? nested;
   if (!raw) {
     return {
-      accruedKopeks: response.estimatedTotalKopeks,
+      accruedKopeks: response.totalKopeks ?? response.estimatedTotalKopeks,
       disputedKopeks: response.disputedKopeks,
     };
   }
   return {
-    accruedKopeks: raw.accruedKopeks ?? response.estimatedTotalKopeks,
+    accruedKopeks: raw.accruedKopeks ?? response.totalKopeks ?? response.estimatedTotalKopeks,
     disputedKopeks: raw.disputedKopeks ?? response.disputedKopeks,
     grossPayableKopeks: raw.grossPayableKopeks,
     paidKopeks: raw.paidKopeks,
@@ -602,6 +606,7 @@ export function PartnerMoneyPanel({ notify: _notify }: { notify: NotifyFn }) {
         invoice.lines.map(line => ({
           id: line.id,
           invoiceId: invoice.id,
+          invoiceNumber: invoice.number,
           description: line.description,
           amountKopeks: line.amountKopeks,
           status: line.status,
@@ -628,7 +633,7 @@ export function PartnerMoneyPanel({ notify: _notify }: { notify: NotifyFn }) {
     {
       key: "invoice",
       header: "Акт",
-      render: row => <span className="mono">{row.invoiceId.slice(0, 8)}</span>,
+      render: row => <span className="mono">{row.invoiceNumber ?? row.invoiceId.slice(0, 8)}</span>,
     },
     { key: "description", header: "Позиция", render: row => row.description },
     {
@@ -646,7 +651,9 @@ export function PartnerMoneyPanel({ notify: _notify }: { notify: NotifyFn }) {
             Спор: {disputeLabel(row.disputeState ?? "open")}
           </Badge>
         ) : (
-          <Badge tone="neutral">{stateLabel(PARTNER_ACCRUAL_LINE_STATE_LABELS, row.status)}</Badge>
+          <Badge tone={row.status === "accepted" ? "ok" : row.status === "credited" ? "warn" : "neutral"}>
+            {stateLabel(PARTNER_ACCRUAL_LINE_STATE_LABELS, row.status)}
+          </Badge>
         ),
     },
   ];
@@ -701,15 +708,29 @@ export function PartnerMoneyPanel({ notify: _notify }: { notify: NotifyFn }) {
         subtitle="Что начислено, что оспорено и что выплачено"
       />
       <StatGrid>
-        <StatTile label="Начислено всего" value={moneyOrDash(balance.accruedKopeks)} />
         <StatTile
-          label="Оспорено"
+          label="Начислено"
+          value={moneyOrDash(balance.accruedKopeks)}
+          hint="С учётом сторно и корректировок"
+        />
+        <StatTile
+          label="Оспорено / Сторнировано"
           value={moneyOrDash(balance.disputedKopeks)}
           tone={balance.disputedKopeks ? "warn" : "default"}
+          hint="Оспоренные суммы до решения по спору"
         />
         <StatTile label="Выплачено" value={moneyOrDash(balance.paidKopeks)} />
-        <StatTile label="Зарезервировано" value={moneyOrDash(balance.reservedKopeks)} />
-        <StatTile label="К выплате" value={moneyOrDash(balance.availableKopeks)} tone="accent" />
+        <StatTile
+          label="Зарезервировано в выплатах"
+          value={moneyOrDash(balance.reservedKopeks)}
+          hint="Запланированные и ожидающие одобрения выплаты"
+        />
+        <StatTile
+          label="Доступно к новой выплате"
+          value={moneyOrDash(balance.availableKopeks)}
+          tone="accent"
+          hint="Начислено минус оспорено, выплачено и резерв"
+        />
         <StatTile label="Выплат" value={payoutTotal ?? payouts.length} />
         <StatTile label="Кредит-нот" value={creditNoteTotal ?? creditNotes.length} />
         <StatTile

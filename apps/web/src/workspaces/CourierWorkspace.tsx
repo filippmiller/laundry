@@ -13,6 +13,7 @@ import {
   RefreshCw,
   ScanLine,
   ShieldCheck,
+  Smartphone,
   Square,
   Truck,
   Wifi,
@@ -165,7 +166,22 @@ type DeliveryOutcome =
 type RejectedScanInfo = {
   clientEventId: string;
   scannedId?: string;
+  displayId?: string;
   reason: string;
+};
+
+type CustodySeal = {
+  id: string;
+  serialNumber: string;
+  state: string;
+};
+
+type CourierDevice = {
+  id: string;
+  deviceId: string;
+  label: string | null;
+  state: string;
+  createdAt: string;
 };
 
 type SyncSummary = {
@@ -250,19 +266,6 @@ const DELIVERY_OUTCOME_OPTIONS: Array<{ value: DeliveryOutcome; label: string }>
   { value: "refused", label: "Отказ получателя" },
   { value: "damaged", label: "Повреждение при доставке" },
 ];
-
-/**
- * The next code in a series: "BAG-001" becomes "BAG-002", "DEMO-SEAL-007" becomes
- * "DEMO-SEAL-008". The demo seed provides twenty bags and twenty seals, so a shift can hand
- * over one of each per customer without ever colliding with the unique constraints.
- */
-function nextSequentialCode(current: string): string {
-  const trimmed = current.trim();
-  const match = /^(.*?)(\d+)$/.exec(trimmed);
-  if (!match) return `${trimmed}-${Date.now()}`;
-  const [, prefix, digits] = match;
-  return `${prefix}${String(Number(digits) + 1).padStart(digits.length, "0")}`;
-}
 
 function normalizeShift(raw: unknown): CourierShift | null {
   if (!raw || typeof raw !== "object") return null;
@@ -402,9 +405,12 @@ function parseSyncResponse(raw: unknown, sentScans: QueuedScan[]): {
       } else if (status === "duplicate") {
         if (id) duplicateIds.push(id);
       } else if (status === "rejected") {
+        const matched = byId.get(id);
+        const ctxPub = typeof matched?.context?.publicNumber === "string" ? matched.context.publicNumber : undefined;
         rejectedReasons.push({
           clientEventId: id,
-          scannedId: byId.get(id)?.scannedId,
+          scannedId: matched?.scannedId,
+          displayId: ctxPub || matched?.scannedId,
           reason: formatError(item.reason ?? item.code ?? item.message ?? "Отклонено сервером"),
         });
       }
@@ -428,17 +434,23 @@ function parseSyncResponse(raw: unknown, sentScans: QueuedScan[]): {
     if (Array.isArray(obj.rejected)) {
       for (const r of obj.rejected) {
         if (typeof r === "string") {
+          const matched = byId.get(r);
+          const ctxPub = typeof matched?.context?.publicNumber === "string" ? matched.context.publicNumber : undefined;
           rejectedReasons.push({
             clientEventId: r,
-            scannedId: byId.get(r)?.scannedId,
+            scannedId: matched?.scannedId,
+            displayId: ctxPub || matched?.scannedId,
             reason: "Отклонено сервером",
           });
         } else if (r && typeof r === "object") {
           const item = r as Record<string, unknown>;
           const id = String(item.clientEventId ?? "");
+          const matched = byId.get(id);
+          const ctxPub = typeof matched?.context?.publicNumber === "string" ? matched.context.publicNumber : undefined;
           rejectedReasons.push({
             clientEventId: id,
-            scannedId: byId.get(id)?.scannedId,
+            scannedId: matched?.scannedId,
+            displayId: ctxPub || matched?.scannedId,
             reason: formatError(item.reason ?? item.code ?? item.message ?? "Отклонено сервером"),
           });
         }
@@ -519,8 +531,15 @@ export function CourierWorkspace({
   const [pendingQueueCount, setPendingQueueCount] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [lastSync, setLastSync] = useState<SyncSummary | null>(null);
+  const [rejectedByEventId, setRejectedByEventId] = useState<Record<string, string>>({});
   const syncingRef = useRef(false);
   const prevOnlineRef = useRef(isOnline);
+
+  // Devices state
+  const [devices, setDevices] = useState<CourierDevice[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [deviceLabelInput, setDeviceLabelInput] = useState("");
+  const [registeringDevice, setRegisteringDevice] = useState(false);
 
   // Route & stops state
   const [stops, setStops] = useState<RouteStop[]>([]);
@@ -530,9 +549,11 @@ export function CourierWorkspace({
 
   // Pickup intake state
   const [intakeMode, setIntakeMode] = useState<IntakeMode>("economy_bag");
-  const [containerCode, setContainerCode] = useState("BAG-001");
-  const [sealSerial, setSealSerial] = useState("DEMO-SEAL-001");
-  const [weightGrams, setWeightGrams] = useState("2500");
+  const [containerCode, setContainerCode] = useState("");
+  const [sealSerial, setSealSerial] = useState("");
+  const [availableSeals, setAvailableSeals] = useState<CustodySeal[]>([]);
+  const [manualSealMode, setManualSealMode] = useState(false);
+  const [weightGrams, setWeightGrams] = useState("");
   const [handoffCode, setHandoffCode] = useState("");
   const [picked, setPicked] = useState<PickedGarment[]>([]);
   const [itemMeta, setItemMeta] = useState<Record<string, IntakeItemMeta>>({});
@@ -547,10 +568,11 @@ export function CourierWorkspace({
   const [checkedGarments, setCheckedGarments] = useState<Record<string, boolean>>({});
   const [deliveryPin, setDeliveryPin] = useState("");
   const [deliveryNote, setDeliveryNote] = useState("");
+  const [deliveryEvidenceIds, setDeliveryEvidenceIds] = useState<string[]>([]);
   const [deliveryBusy, setDeliveryBusy] = useState(false);
 
   const selectedStop = useMemo(
-    () => stops.find(s => s.stopId === selectedStopId) ?? stops[0] ?? null,
+    () => (selectedStopId ? (stops.find(s => s.stopId === selectedStopId) ?? null) : null),
     [stops, selectedStopId],
   );
 
@@ -612,7 +634,7 @@ export function CourierWorkspace({
     }
   }, [shiftGen, notify]);
 
-  const loadRoute = useCallback(async () => {
+  const loadRoute = useCallback(async (options?: { preserveEmptySelection?: boolean }) => {
     const token = routeGen.beginFresh();
     setRouteLoading(true);
     try {
@@ -622,8 +644,9 @@ export function CourierWorkspace({
       setStops(nextStops);
       setSelectedStopId(prev => {
         if (prev && nextStops.some(s => s.stopId === prev)) return prev;
+        if (options?.preserveEmptySelection && prev === "") return "";
         const firstActive = nextStops.find(s => s.state !== "completed");
-        return firstActive?.stopId ?? nextStops[0]?.stopId ?? "";
+        return firstActive?.stopId ?? "";
       });
     } catch (err) {
       if (!routeGen.isCurrent(token)) return;
@@ -636,6 +659,32 @@ export function CourierWorkspace({
       if (routeGen.isCurrent(token)) setRouteLoading(false);
     }
   }, [routeGen, notify]);
+
+  const loadSeals = useCallback(async () => {
+    try {
+      const res = await api<{ seals?: CustodySeal[] }>("/custody/seals");
+      const available = (res?.seals ?? []).filter(s => s.state === "available");
+      setAvailableSeals(available);
+      setSealSerial(prev => {
+        if (prev && available.some(s => s.serialNumber === prev)) return prev;
+        return prev || available[0]?.serialNumber || "";
+      });
+    } catch {
+      // Keep manual fallback if seals endpoint is temporarily unavailable
+    }
+  }, []);
+
+  const loadDevices = useCallback(async () => {
+    setDevicesLoading(true);
+    try {
+      const res = await api<{ devices?: CourierDevice[] }>("/courier/devices");
+      setDevices(res?.devices ?? []);
+    } catch {
+      // Non-fatal offline or permission fallback
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -655,7 +704,9 @@ export function CourierWorkspace({
   useEffect(() => {
     void loadShift();
     void loadRoute();
-  }, [loadShift, loadRoute]);
+    void loadSeals();
+    void loadDevices();
+  }, [loadShift, loadRoute, loadSeals, loadDevices]);
 
   useEffect(() => {
     void refreshQueue();
@@ -795,6 +846,7 @@ export function CourierWorkspace({
     setPicked([]);
     setItemMeta({});
     setIntakeEvidenceIds([]);
+    setDeliveryEvidenceIds([]);
     setDualConfirmed(false);
     setIntakeMode(requiredIntakeMode ?? "economy_bag");
   }, [selectedStop?.stopId, requiredIntakeMode]);
@@ -854,6 +906,7 @@ export function CourierWorkspace({
       let totalDuplicate = 0;
       let totalRejected = 0;
       const allRejectedReasons: RejectedScanInfo[] = [];
+      const removedIds: string[] = [];
 
       for (let i = 0; i < scans.length; i += SYNC_BATCH_SIZE) {
         const chunk = scans.slice(i, i + SYNC_BATCH_SIZE);
@@ -867,6 +920,7 @@ export function CourierWorkspace({
         const { idsToRemove, summary } = parseSyncResponse(res, chunk);
         if (idsToRemove.length > 0) {
           await removeScans(idsToRemove, actorScope);
+          removedIds.push(...idsToRemove);
         }
         totalAccepted += summary.accepted;
         totalDuplicate += summary.duplicate;
@@ -874,6 +928,15 @@ export function CourierWorkspace({
         allRejectedReasons.push(...summary.rejectedReasons);
       }
 
+      setRejectedByEventId(prev => {
+        const next = { ...prev };
+        for (const id of removedIds) delete next[id];
+        for (const rej of allRejectedReasons) {
+          if (rej.clientEventId) next[rej.clientEventId] = rej.reason;
+        }
+        return next;
+      });
+      await loadDevices();
       await refreshQueue();
       const combinedSummary: SyncSummary = {
         accepted: totalAccepted,
@@ -917,6 +980,11 @@ export function CourierWorkspace({
       if (!actorScope) return;
       try {
         await removeScans([clientEventId], actorScope);
+        setRejectedByEventId(prev => {
+          const next = { ...prev };
+          delete next[clientEventId];
+          return next;
+        });
         setLastSync(prev =>
           prev
             ? {
@@ -932,6 +1000,35 @@ export function CourierWorkspace({
     },
     [actorScope, notify, refreshQueue],
   );
+
+  const handleRegisterDevice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deviceId) {
+      notify({ kind: "error", text: "Идентификатор устройства ещё не сформирован." });
+      return;
+    }
+    if (!isOnline) {
+      notify({ kind: "error", text: "Нет подключения к сети для регистрации устройства." });
+      return;
+    }
+    setRegisteringDevice(true);
+    try {
+      await api("/courier/devices", {
+        method: "POST",
+        body: {
+          deviceId,
+          ...(deviceLabelInput.trim() ? { label: deviceLabelInput.trim() } : {}),
+        },
+      });
+      setDeviceLabelInput("");
+      notify({ kind: "ok", text: "Устройство привязано к профилю курьера." });
+      await loadDevices();
+    } catch (err) {
+      notify({ kind: "error", text: formatError(err) });
+    } finally {
+      setRegisteringDevice(false);
+    }
+  };
 
   const enqueueAndMaybeFlush = useCallback(
     async (
@@ -958,9 +1055,13 @@ export function CourierWorkspace({
       if (isOnline) {
         await syncQueue();
       } else {
+        const displayLabel =
+          typeof context.publicNumber === "string" && context.publicNumber
+            ? context.publicNumber
+            : scannedId;
         notify({
           kind: "ok",
-          text: `Скан ${scannedId} сохранён в офлайн-очередь (IndexedDB).`,
+          text: `Скан ${displayLabel} сохранён в офлайн-очередь (IndexedDB).`,
         });
       }
     },
@@ -1070,6 +1171,9 @@ export function CourierWorkspace({
       if (ordMatch) {
         const orderId = ordMatch[1].trim();
         const pin = ordMatch[2].trim();
+        const matchedStop =
+          stops.find(s => s.orderId === orderId) ??
+          (selectedStop?.orderId === orderId ? selectedStop : null);
         if (selectedStop && selectedStop.orderId === orderId && pin) {
           if (selectedStop.kind === "pickup") {
             setHandoffCode(pin);
@@ -1078,7 +1182,8 @@ export function CourierWorkspace({
           }
         }
         void enqueueAndMaybeFlush("order", orderId, {
-          stopId: selectedStop?.stopId,
+          stopId: matchedStop?.stopId ?? selectedStop?.stopId,
+          ...(matchedStop?.publicNumber ? { publicNumber: matchedStop.publicNumber } : {}),
           shiftId: shift?.shiftId,
           source: "qr",
           hasPin: Boolean(pin),
@@ -1088,9 +1193,13 @@ export function CourierWorkspace({
 
       if (/^(DEMO-SEAL-|SEAL-)/i.test(code)) {
         setSealSerial(code);
+        if (!availableSeals.some(s => s.serialNumber === code)) {
+          setManualSealMode(true);
+        }
         void enqueueAndMaybeFlush("seal", code, {
           stopId: selectedStop?.stopId,
           orderId: selectedStop?.orderId,
+          ...(selectedStop?.publicNumber ? { publicNumber: selectedStop.publicNumber } : {}),
           shiftId: shift?.shiftId,
           source: "qr",
         });
@@ -1102,6 +1211,7 @@ export function CourierWorkspace({
         void enqueueAndMaybeFlush("container", code, {
           stopId: selectedStop?.stopId,
           orderId: selectedStop?.orderId,
+          ...(selectedStop?.publicNumber ? { publicNumber: selectedStop.publicNumber } : {}),
           shiftId: shift?.shiftId,
           source: "qr",
         });
@@ -1111,11 +1221,12 @@ export function CourierWorkspace({
       void enqueueAndMaybeFlush("seal", code, {
         stopId: selectedStop?.stopId,
         orderId: selectedStop?.orderId,
+        ...(selectedStop?.publicNumber ? { publicNumber: selectedStop.publicNumber } : {}),
         shiftId: shift?.shiftId,
         source: "qr_manual",
       });
     },
-    [enqueueAndMaybeFlush, selectedStop, shift?.shiftId],
+    [availableSeals, enqueueAndMaybeFlush, selectedStop, shift?.shiftId, stops],
   );
 
   const handleCloseScanner = useCallback(() => {
@@ -1129,6 +1240,7 @@ export function CourierWorkspace({
     }
     await enqueueAndMaybeFlush("order", selectedStop.orderId, {
       stopId: selectedStop.stopId,
+      publicNumber: selectedStop.publicNumber,
       sequence: selectedStop.sequence,
       kind: selectedStop.kind,
       shiftId: shift?.shiftId,
@@ -1210,6 +1322,14 @@ export function CourierWorkspace({
     }
 
     const parsedWeight = Number(weightGrams);
+    if (!containerCode.trim()) {
+      notify({ kind: "error", text: "Укажите код контейнера / мешка." });
+      return;
+    }
+    if (!sealSerial.trim()) {
+      notify({ kind: "error", text: "Выберите или введите серийный номер пломбы." });
+      return;
+    }
     if (!Number.isFinite(parsedWeight) || parsedWeight <= 0) {
       notify({ kind: "error", text: "Укажите корректный вес в граммах." });
       return;
@@ -1298,13 +1418,15 @@ export function CourierWorkspace({
       });
       setDualConfirmed(false);
       setHandoffCode("");
+      setPicked([]);
+      setItemMeta({});
       setIntakeEvidenceIds([]);
-      // Every handover needs its own bag and seal: the bag stays assigned to the order it was
-      // received with, and the seal moves to `assigned`. Reusing the same codes made the second
-      // customer of a shift fail with a custody conflict.
-      setContainerCode(nextSequentialCode(containerCode));
-      setSealSerial(nextSequentialCode(sealSerial));
-      await loadRoute();
+      setContainerCode("");
+      setSealSerial("");
+      setWeightGrams("");
+      setManualSealMode(false);
+      setSelectedStopId("");
+      await Promise.all([loadRoute({ preserveEmptySelection: true }), loadSeals()]);
     } catch (err) {
       notify({ kind: "error", text: formatError(err) });
     } finally {
@@ -1331,10 +1453,12 @@ export function CourierWorkspace({
         // schema, so the courier's selection never reached the service.
         payload.deliveredGarmentIds = selectedGarmentIds;
       }
-      if (deliveryPin.trim()) {
-        // The recipient's PIN is the proof of handover and is checked against the order's
-        // handoff code by the server.
-        payload.recipientProof = { pin: deliveryPin.trim() };
+      const pin = deliveryPin.trim();
+      if (pin || deliveryEvidenceIds.length > 0) {
+        payload.recipientProof = {
+          ...(pin ? { pin } : {}),
+          ...(deliveryEvidenceIds.length > 0 ? { evidenceAssetIds: deliveryEvidenceIds } : {}),
+        };
       }
       if (deliveryNote.trim()) {
         payload.reason = deliveryNote.trim();
@@ -1351,6 +1475,7 @@ export function CourierWorkspace({
       });
       setDeliveryPin("");
       setDeliveryNote("");
+      setDeliveryEvidenceIds([]);
       await loadRoute();
     } catch (err) {
       notify({ kind: "error", text: formatError(err) });
@@ -1363,6 +1488,28 @@ export function CourierWorkspace({
   const declaredItems = orderDetails?.declaredItems ?? [];
   const orderGarments = orderDetails?.garments ?? [];
 
+  const scanDisplayLabel = (scan: QueuedScan): string => {
+    const ctxPublic = typeof scan.context?.publicNumber === "string" ? scan.context.publicNumber : "";
+    if (ctxPublic) return ctxPublic;
+    if (scan.scannedType === "order") {
+      const matched = stops.find(s => s.orderId === scan.scannedId)?.publicNumber;
+      if (matched) return matched;
+    }
+    return scan.scannedId;
+  };
+
+  const rejectedDisplayLabel = (rej: RejectedScanInfo): string => {
+    const matchedScan = pendingScans.find(s => s.clientEventId === rej.clientEventId);
+    if (matchedScan) return scanDisplayLabel(matchedScan);
+    if (rej.displayId) {
+      return stops.find(s => s.orderId === rej.displayId)?.publicNumber ?? rej.displayId;
+    }
+    if (rej.scannedId) {
+      return stops.find(s => s.orderId === rej.scannedId)?.publicNumber ?? rej.scannedId;
+    }
+    return "";
+  };
+
   return (
     <div className="workspace-grid">
       <PageHeader
@@ -1372,7 +1519,7 @@ export function CourierWorkspace({
       />
 
       {/* 1. Приёмка на адресе (для kind === "pickup") */}
-      {selectedStop?.kind === "pickup" && (
+      {selectedStop?.kind === "pickup" && selectedStop.state !== "completed" && (
         <section aria-label="Приёмка на адресе">
           <Card>
             <CardHeader
@@ -1439,12 +1586,51 @@ export function CourierWorkspace({
                   <Field label="Серийный номер пломбы">
                     {({ id }) => (
                       <div className="row row--tight">
-                        <Input
-                          id={id}
-                          value={sealSerial}
-                          onChange={e => setSealSerial(e.target.value)}
-                          placeholder="DEMO-SEAL-001"
-                        />
+                        {availableSeals.length > 0 && !manualSealMode ? (
+                          <select
+                            id={id}
+                            className="select"
+                            value={sealSerial}
+                            onChange={e => {
+                              if (e.target.value === "__manual__") {
+                                setManualSealMode(true);
+                                setSealSerial("");
+                              } else {
+                                setSealSerial(e.target.value);
+                              }
+                            }}
+                          >
+                            <option value="">Выберите пломбу…</option>
+                            {availableSeals.map(seal => (
+                              <option key={seal.id} value={seal.serialNumber}>
+                                {seal.serialNumber}
+                              </option>
+                            ))}
+                            <option value="__manual__">Ввести вручную…</option>
+                          </select>
+                        ) : (
+                          <>
+                            <Input
+                              id={id}
+                              value={sealSerial}
+                              onChange={e => setSealSerial(e.target.value)}
+                              placeholder="DEMO-SEAL-001"
+                            />
+                            {availableSeals.length > 0 && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => {
+                                  setManualSealMode(false);
+                                  setSealSerial(availableSeals[0]?.serialNumber ?? "");
+                                }}
+                              >
+                                Из списка
+                              </Button>
+                            )}
+                          </>
+                        )}
                         <IconButton
                           label="Сканировать QR пломбы"
                           icon={<QrCode size={18} aria-hidden="true" />}
@@ -1629,7 +1815,7 @@ export function CourierWorkspace({
       )}
 
       {/* 2. Выдача заказа клиенту (для kind === "delivery") */}
-      {selectedStop?.kind === "delivery" && (
+      {selectedStop?.kind === "delivery" && selectedStop.state !== "completed" && (
         <section aria-label="Выдача заказа клиенту">
           <Card>
             <CardHeader
@@ -1734,6 +1920,7 @@ export function CourierWorkspace({
                   purpose="delivery_proof"
                   title="Фотофиксация выдачи"
                   notify={notify}
+                  onUploadedIdsChange={setDeliveryEvidenceIds}
                 />
 
                 <div className="button-row">
@@ -2097,18 +2284,24 @@ export function CourierWorkspace({
                 <span className="muted">Ожидают синхронизации ({pendingScans.length}):</span>
                 <ul className="list">
                   {pendingScans.map(scan => {
-                    const rejectedInfo = lastSync?.rejectedReasons.find(
-                      r => r.clientEventId === scan.clientEventId,
-                    );
+                    const rejectedReason =
+                      rejectedByEventId[scan.clientEventId] ??
+                      lastSync?.rejectedReasons.find(
+                        r => r.clientEventId === scan.clientEventId,
+                      )?.reason;
+                    const displayLabel = scanDisplayLabel(scan);
                     return (
                       <li key={scan.clientEventId} className="list-item">
                         <span className="row row--tight">
-                          <Badge tone={rejectedInfo ? "danger" : "neutral"}>
+                          <Badge tone={rejectedReason ? "danger" : "neutral"}>
                             {stateLabel(SCAN_TYPE_LABELS, scan.scannedType)}
                           </Badge>
-                          <span>{scan.scannedId}</span>
-                          {rejectedInfo && (
-                            <span className="muted">· {rejectedInfo.reason}</span>
+                          <span className="mono">{displayLabel}</span>
+                          {rejectedReason && (
+                            <>
+                              <Badge tone="danger">Отклонён</Badge>
+                              <span className="muted">· {rejectedReason}</span>
+                            </>
                           )}
                         </span>
                         <span className="row row--tight">
@@ -2143,20 +2336,97 @@ export function CourierWorkspace({
                   </StatGrid>
                   {lastSync.rejectedReasons.length > 0 && (
                     <div className="stack stack--tight">
-                      {lastSync.rejectedReasons.map((rej, idx) => (
-                        <div key={`${rej.clientEventId}-${idx}`} className="alert-banner">
-                          <AlertTriangle size={16} aria-hidden="true" />
-                          <span>
-                            {rej.scannedId ? `${rej.scannedId}: ` : ""}
-                            {rej.reason}
-                          </span>
-                        </div>
-                      ))}
+                      {lastSync.rejectedReasons.map((rej, idx) => {
+                        const rejLabel = rejectedDisplayLabel(rej);
+                        const stillInQueue = pendingScans.some(
+                          s => s.clientEventId === rej.clientEventId,
+                        );
+                        return (
+                          <div key={`${rej.clientEventId}-${idx}`} className="alert-banner">
+                            <AlertTriangle size={16} aria-hidden="true" />
+                            <span className="u-flex-1">
+                              {rejLabel ? <strong className="mono">{rejLabel}: </strong> : null}
+                              {rej.reason}
+                            </span>
+                            {stillInQueue && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => void handleRemoveScan(rej.clientEventId)}
+                              >
+                                Удалить из очереди
+                              </Button>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </Card>
               </div>
             )}
+
+            <div className="panel-muted stack">
+              <div className="row row--between">
+                <span className="row row--tight">
+                  <Smartphone size={18} aria-hidden="true" />
+                  <strong>Устройства курьера</strong>
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={devicesLoading || !isOnline}
+                  leadingIcon={<RefreshCw size={14} aria-hidden="true" />}
+                  onClick={() => void loadDevices()}
+                >
+                  {devicesLoading ? "Обновление..." : "Обновить"}
+                </Button>
+              </div>
+              <form className="row row--tight u-ai-end" onSubmit={e => void handleRegisterDevice(e)}>
+                <Input
+                  label="Название текущего устройства"
+                  className="u-flex-1"
+                  value={deviceLabelInput}
+                  onChange={e => setDeviceLabelInput(e.target.value)}
+                  placeholder="Например: Смартфон курьера"
+                  maxLength={120}
+                />
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  disabled={registeringDevice || !deviceId || !isOnline}
+                >
+                  {registeringDevice ? "Привязка..." : "Привязать устройство"}
+                </Button>
+              </form>
+              {devices.length === 0 ? (
+                <p className="muted">
+                  {devicesLoading
+                    ? "Загрузка списка устройств..."
+                    : "Привязанных устройств пока нет."}
+                </p>
+              ) : (
+                <ul className="list">
+                  {devices.map(dev => (
+                    <li key={dev.id} className="list-item">
+                      <span className="row row--tight">
+                        <strong>{dev.label || "Устройство без названия"}</strong>
+                        <span className="mono muted">{dev.deviceId.slice(0, 8)}</span>
+                        {dev.deviceId === deviceId && <Badge tone="accent">Текущее</Badge>}
+                      </span>
+                      <span className="row row--tight">
+                        <Badge tone={dev.state === "active" ? "ok" : "neutral"}>
+                          {dev.state === "active" ? "Активно" : "Отключено"}
+                        </Badge>
+                        <span className="muted">{dt(dev.createdAt)}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </CardBody>
         </Card>
       </section>

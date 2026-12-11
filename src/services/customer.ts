@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { buildings, cities, customerAddresses, entrances, notifications, orders, outboxEvents } from "../db/schema.js";
+import { buildings, cities, customerAddresses, customerInvoices, entrances, notifications, orders, outboxEvents } from "../db/schema.js";
 import { assertRole, type Principal } from "../core/context.js";
 import { decodeKeysetCursor, encodeKeysetCursor, pgCursorTimestampSql } from "../core/cursor.js";
 import { AppError, errors } from "../core/errors.js";
@@ -16,6 +16,7 @@ export async function listAddresses(db: Db, principal: Principal) {
     id: customerAddresses.id,
     buildingId: customerAddresses.buildingId,
     entranceId: customerAddresses.entranceId,
+    entranceLabel: entrances.label,
     apartment: customerAddresses.apartment,
     notes: customerAddresses.notes,
     buildingAddress: buildings.address,
@@ -24,6 +25,7 @@ export async function listAddresses(db: Db, principal: Principal) {
   }).from(customerAddresses)
     .innerJoin(buildings, eq(buildings.id, customerAddresses.buildingId))
     .innerJoin(cities, eq(cities.id, buildings.cityId))
+    .leftJoin(entrances, eq(entrances.id, customerAddresses.entranceId))
     .where(and(
       eq(customerAddresses.organizationId, principal.organizationId),
       eq(customerAddresses.customerId, principal.userId),
@@ -245,9 +247,18 @@ export async function trackOrder(
       eq(outboxEvents.aggregateType, "order"),
       eq(outboxEvents.aggregateId, order.id),
     )).orderBy(desc(outboxEvents.createdAt)).limit(1);
+  const [paidInvoice] = await db.select({ id: customerInvoices.id })
+    .from(customerInvoices)
+    .where(and(
+      eq(customerInvoices.organizationId, organizationId),
+      eq(customerInvoices.orderId, order.id),
+      eq(customerInvoices.state, "paid"),
+    ))
+    .limit(1);
   return {
     publicNumber: order.publicNumber,
     state: order.lifecycleState,
+    paymentState: (paidInvoice ? "paid" : "unpaid") as "paid" | "unpaid",
     updatedAt: lastEvent?.at ?? order.createdAt,
   };
 }

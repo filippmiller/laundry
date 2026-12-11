@@ -731,7 +731,7 @@ export function ItemMixPanel({ notify, refreshToken }: { notify: NotifyFn; refre
         </h2>
         <div className="u-flex u-ai-center u-gap-10px u-fw-wrap">
           <label className="muted" htmlFor="item-mix-window">Период</label>
-          <select className="u-mbs-44px"
+          <select className="select u-mbs-44px"
             id="item-mix-window"
             value={days}
             onChange={event => setDays(Number(event.target.value))}
@@ -946,7 +946,7 @@ export function ChronometryPanel({ notify, refreshToken }: { notify: NotifyFn; r
         </h2>
         <div className="u-flex u-ai-center u-gap-10px u-fw-wrap">
           <label className="muted" htmlFor="chronometry-window">Период</label>
-          <select className="u-mbs-44px"
+          <select className="select u-mbs-44px"
             id="chronometry-window"
             value={days}
             onChange={event => setDays(Number(event.target.value))}
@@ -1082,7 +1082,7 @@ export function ChurnPanel({ notify, refreshToken }: { notify: NotifyFn; refresh
         </h2>
         <div className="u-flex u-ai-center u-gap-10px u-fw-wrap">
           <label className="muted" htmlFor="churn-window">Период</label>
-          <select className="u-mbs-44px"
+          <select className="select u-mbs-44px"
             id="churn-window"
             value={days}
             onChange={event => setDays(Number(event.target.value))}

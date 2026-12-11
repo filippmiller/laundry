@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Printer, FileText } from "lucide-react";
 import { api, dt, money } from "../api";
+import { formatError } from "../labels";
 import { ModalDialog } from "./ModalDialog";
 
 export type DocumentKind = "customer_invoice" | "intake_receipt" | "partner_act" | "upd_draft";
@@ -40,7 +41,7 @@ export function DocumentPrintModal({ open, kind, id, onClose }: Props) {
     setDoc(null);
     api<RussianDocumentDto>(`/documents/${kind}/${id}`)
       .then(data => { if (!cancelled) setDoc(data); })
-      .catch(err => { if (!cancelled) setError(err instanceof Error ? err.message : "Ошибка загрузки документа"); });
+      .catch(err => { if (!cancelled) setError(formatError(err)); });
     return () => { cancelled = true; };
   }, [open, kind, id]);
 

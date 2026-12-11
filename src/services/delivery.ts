@@ -2,7 +2,7 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, sql, sum } from "drizzl
 import type { Db, Tx } from "../db/client.js";
 import {
   buildings, claims, containerAssignments, courierShifts, custodyDiscrepancies, custodyEvents, customerAddresses,
-  deliveryAttempts, garments, notifications, orders, partners, paymentIntents, quotes, routes, routeStops,
+  deliveryAttempts, evidenceAssets, garments, notifications, orders, partners, paymentIntents, quotes, routes, routeStops,
   serviceWindows, slotReservations, users, vehicles,
 } from "../db/schema.js";
 import { assertRole, type Principal, ROLE_GROUPS } from "../core/context.js";
@@ -238,18 +238,74 @@ export async function currentCourierStops(db: Db, principal: Principal) {
     .leftJoin(customerAddresses, eq(customerAddresses.id, orders.addressId))
     .leftJoin(buildings, eq(buildings.id, customerAddresses.buildingId))
     .where(activeCourierStopsFilter(principal))
-    .orderBy(routeStops.sequence)
+    .orderBy(asc(routeStops.sequence), asc(routes.plannedStart), asc(routeStops.id))
     .limit(50);
 
-  return rows.map(({ quoteSnapshot, ...stop }) => {
+  const hasDuplicateSequences = new Set(rows.map(row => row.sequence)).size !== rows.length;
+  return rows.map(({ quoteSnapshot, ...stop }, index) => {
     const snap = (quoteSnapshot ?? {}) as { lines?: Array<{ kind?: string; tier?: string }> };
     const quotedTiers = [...new Set(
       (snap.lines ?? [])
         .filter(line => line.kind === "service" && typeof line.tier === "string")
         .map(line => line.tier!),
     )];
-    return { ...stop, quotedTiers };
+    return {
+      ...stop,
+      sequence: hasDuplicateSequences ? index + 1 : stop.sequence,
+      quotedTiers,
+    };
   });
+}
+
+export async function listDriverTransportStops(db: Db, principal: Principal) {
+  assertRole(principal, "driver", "dispatcher", "platform_admin");
+  const canViewAllStops = principal.roles.some(r => r === "dispatcher" || r === "platform_admin");
+  const rows = await db.select({
+    stopId: routeStops.id,
+    orderId: routeStops.orderId,
+    publicNumber: orders.publicNumber,
+    kind: routeStops.kind,
+    state: routeStops.state,
+    sequence: routeStops.sequence,
+    buildingLabel: buildings.address,
+    windowStart: routeStops.windowStart,
+    windowEnd: routeStops.windowEnd,
+  }).from(routeStops)
+    .innerJoin(routes, and(
+      eq(routes.id, routeStops.routeId),
+      eq(routes.organizationId, principal.organizationId),
+    ))
+    .innerJoin(courierShifts, and(
+      eq(courierShifts.id, routes.shiftId),
+      eq(courierShifts.organizationId, principal.organizationId),
+    ))
+    .innerJoin(orders, and(
+      eq(orders.id, routeStops.orderId),
+      eq(orders.organizationId, principal.organizationId),
+    ))
+    .leftJoin(customerAddresses, eq(customerAddresses.id, orders.addressId))
+    .leftJoin(buildings, eq(buildings.id, sql`COALESCE(${routeStops.buildingId}, ${customerAddresses.buildingId})`))
+    .where(and(
+      eq(routeStops.organizationId, principal.organizationId),
+      inArray(routeStops.state, ["pending", "en_route", "arrived"]),
+      canViewAllStops ? undefined : eq(courierShifts.courierId, principal.userId),
+    ))
+    .orderBy(asc(routeStops.sequence), asc(routeStops.windowStart), asc(routeStops.id))
+    .limit(100);
+
+  return {
+    stops: rows.map(row => ({
+      stopId: row.stopId,
+      orderId: row.orderId,
+      publicNumber: row.publicNumber,
+      kind: row.kind,
+      state: row.state,
+      sequence: row.sequence,
+      buildingLabel: row.buildingLabel ?? null,
+      windowStart: row.windowStart,
+      windowEnd: row.windowEnd,
+    })),
+  };
 }
 
 export async function startStop(db: Db, principal: Principal, input: { stopId: string; key: string }) {
@@ -399,11 +455,57 @@ export async function arriveStop(db: Db, principal: Principal, input: { stopId: 
   });
 }
 
+const PROOF_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALLOWED_PROOF_KEYS = new Set(["pin", "signature", "evidenceAssetIds"]);
+
+function parseStrictRecipientProof(raw: unknown): {
+  pin?: string;
+  signature?: string;
+  evidenceAssetIds?: string[];
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
+  }
+  const proof = raw as Record<string, unknown>;
+  const keys = Object.keys(proof);
+  if (keys.length === 0 || keys.some(key => !ALLOWED_PROOF_KEYS.has(key))) {
+    throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
+  }
+  const parsed: { pin?: string; signature?: string; evidenceAssetIds?: string[] } = {};
+  if (proof.pin !== undefined) {
+    if (typeof proof.pin !== "string" || proof.pin.trim().length === 0) {
+      throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
+    }
+    parsed.pin = proof.pin.trim();
+  }
+  if (proof.signature !== undefined) {
+    if (typeof proof.signature !== "string" || proof.signature.trim().length === 0) {
+      throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
+    }
+    parsed.signature = proof.signature.trim();
+  }
+  if (proof.evidenceAssetIds !== undefined) {
+    if (
+      !Array.isArray(proof.evidenceAssetIds)
+      || proof.evidenceAssetIds.length === 0
+      || !proof.evidenceAssetIds.every(id => typeof id === "string" && PROOF_UUID_RE.test(id))
+      || new Set(proof.evidenceAssetIds).size !== proof.evidenceAssetIds.length
+    ) {
+      throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
+    }
+    parsed.evidenceAssetIds = proof.evidenceAssetIds;
+  }
+  if (!parsed.pin && !parsed.signature && !parsed.evidenceAssetIds) {
+    throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
+  }
+  return parsed;
+}
+
 export type DeliveryAttemptInput = {
   stopId: string;
   outcome: "delivered" | "partial" | "recipient_unavailable" | "wrong_recipient" | "refused" | "damaged";
   deliveredGarmentIds?: string[];
-  recipientProof?: Record<string, unknown>;
+  recipientProof?: { pin?: string; signature?: string; evidenceAssetIds?: string[] } | Record<string, unknown>;
   reason?: string;
   expectedVersion?: number;
   key: string;
@@ -501,15 +603,33 @@ export async function recordDeliveryAttempt(db: Db, principal: Principal, input:
       throw new AppError("CUSTODY_CONFLICT", "BAG_ORDER_HAS_NO_ITEMS");
     }
     const needsProof = input.outcome === "delivered" || input.outcome === "partial";
-    if (needsProof && Object.keys(input.recipientProof ?? {}).length === 0) {
-      throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
+    const validatedProof = needsProof ? parseStrictRecipientProof(input.recipientProof) : null;
+    if (validatedProof?.evidenceAssetIds?.length) {
+      const validAssets = await tx.select({ id: evidenceAssets.id })
+        .from(evidenceAssets)
+        .where(and(
+          eq(evidenceAssets.organizationId, principal.organizationId),
+          eq(evidenceAssets.ownerType, "order"),
+          eq(evidenceAssets.ownerId, stop.orderId),
+          eq(evidenceAssets.purpose, "delivery_proof"),
+          isNull(evidenceAssets.deletedAt),
+          inArray(evidenceAssets.status, ["verified", "retained", "legal_hold"]),
+          inArray(evidenceAssets.id, validatedProof.evidenceAssetIds),
+        ));
+      if (validAssets.length !== validatedProof.evidenceAssetIds.length) {
+        throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
+      }
     }
-    const rawPin = input.recipientProof?.pin;
-    const pinProvided = rawPin !== undefined && rawPin !== null
-      && (typeof rawPin !== "string" || rawPin.length > 0 || Object.keys(input.recipientProof ?? {}).length === 1);
-    if (pinProvided && order.handoffCode) {
-      if (String(rawPin).trim() !== order.handoffCode) {
+    if (validatedProof?.pin && order.handoffCode) {
+      if (validatedProof.pin !== order.handoffCode) {
         throw new AppError("FORBIDDEN", "HANDOFF_PIN_MISMATCH");
+      }
+    }
+    if (needsProof && order.handoffCode) {
+      const hasVerifiedPin = Boolean(validatedProof?.pin && validatedProof.pin === order.handoffCode);
+      const hasVerifiedPhoto = Boolean(validatedProof?.evidenceAssetIds?.length);
+      if (!hasVerifiedPin && !hasVerifiedPhoto) {
+        throw new AppError("EVIDENCE_REQUIRED", "RECIPIENT_PROOF_REQUIRED");
       }
     }
     const [attempt] = await tx.insert(deliveryAttempts).values({

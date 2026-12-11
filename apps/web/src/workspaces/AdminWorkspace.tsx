@@ -68,6 +68,7 @@ type FraudSignal = {
   kind: string;
   subjectType: string;
   subjectId?: string;
+  facts?: Record<string, unknown>;
   recommendation: string;
   createdAt?: string;
   occurredAt?: string;
@@ -82,6 +83,8 @@ type AuditEvent = {
   resourceId?: string;
   reason?: string | null;
   actorUserId?: string;
+  metadata?: Record<string, unknown> | null;
+  scopeJson?: Record<string, unknown> | null;
 };
 
 type AuthSession = {
@@ -167,13 +170,58 @@ function getMemberStateTone(state: string): BadgeTone {
   return "info";
 }
 
-const MEMBERS_PAGE_SIZE = 100;
+const ADMIN_PAGE_SIZE = 20;
+
+function PaginationControls({
+  page,
+  totalPages,
+  canPrev,
+  canNext,
+  disabled,
+  onPrev,
+  onNext,
+}: {
+  page: number;
+  totalPages: number;
+  canPrev: boolean;
+  canNext: boolean;
+  disabled?: boolean;
+  onPrev: () => void;
+  onNext: () => void;
+}) {
+  if (totalPages <= 1 && !canPrev && !canNext) return null;
+  return (
+    <div className="row row--between u-mt-12px">
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        disabled={disabled || !canPrev}
+        onClick={onPrev}
+      >
+        Назад
+      </Button>
+      <span className="muted mono">
+        Стр. {page} из {Math.max(1, totalPages)}
+      </span>
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        disabled={disabled || !canNext}
+        onClick={onNext}
+      >
+        Вперёд
+      </Button>
+    </div>
+  );
+}
 
 async function fetchMembersPage(options: {
   cursor?: string | null;
   query?: string;
 }): Promise<{ items: AdminMember[]; totalCount: number; nextCursor: string | null; hasMore: boolean }> {
-  const params = new URLSearchParams({ limit: String(MEMBERS_PAGE_SIZE) });
+  const params = new URLSearchParams({ limit: String(ADMIN_PAGE_SIZE) });
   if (options.cursor) params.set("cursor", options.cursor);
   if (options.query?.trim()) params.set("query", options.query.trim());
   const response = await apiRaw(`/admin/members?${params.toString()}`);
@@ -187,7 +235,15 @@ async function fetchMembersPage(options: {
   return { items, totalCount, nextCursor, hasMore };
 }
 
-export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles?: string[] }) {
+export function AdminWorkspace({
+  notify,
+  roles = [],
+  currentUserId,
+}: {
+  notify: NotifyFn;
+  roles?: string[];
+  currentUserId?: string;
+}) {
   const canAdminWrite = roles.includes("platform_admin");
   const canViewFinance = roles.includes("platform_admin") || roles.includes("platform_finance");
   const [loading, setLoading] = useState(true);
@@ -195,16 +251,20 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
 
   const [metrics, setMetrics] = useState<OpsMetrics | null>(null);
   const [members, setMembers] = useState<AdminMember[]>([]);
+  const [membersUnfilteredTotal, setMembersUnfilteredTotal] = useState<number | null>(null);
   const [membersTotalCount, setMembersTotalCount] = useState<number | null>(null);
   const [membersNextCursor, setMembersNextCursor] = useState<string | null>(null);
   const [membersHasMore, setMembersHasMore] = useState(false);
-  const [membersLoadingMore, setMembersLoadingMore] = useState(false);
+  const [membersPage, setMembersPage] = useState(1);
+  const [membersCursorStack, setMembersCursorStack] = useState<Array<string | null>>([null]);
   const [membersSearch, setMembersSearch] = useState("");
   const [appliedMembersSearch, setAppliedMembersSearch] = useState("");
   const [membersLoadError, setMembersLoadError] = useState<string | null>(null);
   const [signals, setSignals] = useState<FraudSignal[]>([]);
+  const [signalsPage, setSignalsPage] = useState(1);
   const [signalsLoadError, setSignalsLoadError] = useState<string | null>(null);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [auditPage, setAuditPage] = useState(1);
   const [auditLoadError, setAuditLoadError] = useState<string | null>(null);
   const [ownSessions, setOwnSessions] = useState<AuthSession[]>([]);
 
@@ -222,77 +282,78 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
   const membersGenRef = useRef<RequestGeneration | null>(null);
   if (membersGenRef.current === null) membersGenRef.current = createRequestGeneration();
   const membersGen = membersGenRef.current;
-  const membersFreshInFlightRef = useRef(false);
   const membersCursorQueryRef = useRef("");
   const mountedRef = useRef(true);
 
-  const loadMembers = useCallback(async (queryText: string): Promise<{ applied: boolean }> => {
-    if (!mountedRef.current) return { applied: false };
-    const token = membersGen.beginFresh();
-    membersFreshInFlightRef.current = true;
-    setMembersRefreshing(true);
-    setMembersLoadingMore(false);
-    if (queryText !== membersCursorQueryRef.current) {
-      // Never allow a failed refresh for a new query to reuse the previous query's cursor.
-      setMembersNextCursor(null);
-      setMembersHasMore(false);
-    }
-    try {
-      const page = await fetchMembersPage({ query: queryText });
-      if (!membersGen.isCurrent(token) || !mountedRef.current) return { applied: false };
-      membersCursorQueryRef.current = queryText;
-      setMembers(page.items);
-      setMembersTotalCount(page.totalCount);
-      setMembersNextCursor(page.nextCursor);
-      setMembersHasMore(page.hasMore);
-      setMembersLoadError(null);
-      return { applied: true };
-    } catch (err) {
-      if (!membersGen.isCurrent(token) || !mountedRef.current) return { applied: false };
-      const msg = formatError(err);
-      setMembersLoadError(msg);
-      throw err;
-    } finally {
-      if (membersGen.isCurrent(token)) {
-        membersFreshInFlightRef.current = false;
-        if (mountedRef.current) setMembersRefreshing(false);
+  const loadMembersPage = useCallback(
+    async (
+      queryText: string,
+      pageNumber: number,
+      cursor: string | null,
+    ): Promise<{ applied: boolean }> => {
+      if (!mountedRef.current) return { applied: false };
+      const token = membersGen.beginFresh();
+      setMembersRefreshing(true);
+      if (queryText !== membersCursorQueryRef.current) {
+        setMembersNextCursor(null);
+        setMembersHasMore(false);
       }
-    }
-  }, [membersGen]);
+      try {
+        const page = await fetchMembersPage({ query: queryText, cursor });
+        if (!membersGen.isCurrent(token) || !mountedRef.current) return { applied: false };
+        membersCursorQueryRef.current = queryText;
+        setMembers(page.items);
+        setMembersTotalCount(page.totalCount);
+        if (queryText.trim() === "") {
+          setMembersUnfilteredTotal(page.totalCount);
+        }
+        setMembersNextCursor(page.nextCursor);
+        setMembersHasMore(page.hasMore);
+        setMembersPage(pageNumber);
+        setMembersLoadError(null);
+        return { applied: true };
+      } catch (err) {
+        if (!membersGen.isCurrent(token) || !mountedRef.current) return { applied: false };
+        const msg = formatError(err);
+        setMembersLoadError(msg);
+        throw err;
+      } finally {
+        if (membersGen.isCurrent(token) && mountedRef.current) {
+          setMembersRefreshing(false);
+        }
+      }
+    },
+    [membersGen],
+  );
 
-  const loadMoreMembers = useCallback(async () => {
-    if (
-      !mountedRef.current ||
-      !membersNextCursor ||
-      membersLoadingMore ||
-      membersFreshInFlightRef.current ||
-      membersCursorQueryRef.current !== appliedMembersSearch
-    ) {
-      return;
-    }
-    const token = membersGen.beginAppend();
-    setMembersLoadingMore(true);
+  const handleMembersPrevPage = useCallback(async () => {
+    if (membersPage <= 1 || membersRefreshing) return;
+    const targetPage = membersPage - 1;
+    const targetCursor = membersCursorStack[targetPage - 1] ?? null;
     try {
-      const page = await fetchMembersPage({ cursor: membersNextCursor, query: appliedMembersSearch });
-      if (!membersGen.isCurrent(token) || !mountedRef.current) return;
-      setMembers((prev) => {
-        const seen = new Set(prev.map((m) => getMemberRowKey(m)));
-        const appended = page.items.filter((m) => !seen.has(getMemberRowKey(m)));
-        return [...prev, ...appended];
-      });
-      setMembersTotalCount(page.totalCount);
-      setMembersNextCursor(page.nextCursor);
-      setMembersHasMore(page.hasMore);
-      setMembersLoadError(null);
+      await loadMembersPage(appliedMembersSearch, targetPage, targetCursor);
     } catch (err) {
-      if (!membersGen.isCurrent(token) || !mountedRef.current) return;
-      notify({ kind: "error", text: formatError(err) });
-    } finally {
-      if (membersGen.isCurrent(token) && mountedRef.current) {
-        setMembersLoadingMore(false);
-      }
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     }
-  }, [membersGen, membersNextCursor, membersLoadingMore, appliedMembersSearch, notify]);
+  }, [appliedMembersSearch, loadMembersPage, membersCursorStack, membersPage, membersRefreshing, notify]);
+
+  const handleMembersNextPage = useCallback(async () => {
+    if (!membersHasMore || !membersNextCursor || membersRefreshing) return;
+    const targetPage = membersPage + 1;
+    const nextCursor = membersNextCursor;
+    try {
+      const res = await loadMembersPage(appliedMembersSearch, targetPage, nextCursor);
+      if (res.applied) {
+        setMembersCursorStack((prev) => {
+          const next = prev.slice(0, targetPage - 1);
+          next[targetPage - 1] = nextCursor;
+          return next;
+        });
+      }
+    } catch (err) {
+      if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
+    }
+  }, [appliedMembersSearch, loadMembersPage, membersHasMore, membersNextCursor, membersPage, membersRefreshing, notify]);
 
   const loadAllGenRef = useRef<RequestGeneration | null>(null);
   if (loadAllGenRef.current === null) loadAllGenRef.current = createRequestGeneration();
@@ -302,12 +363,13 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
     if (!mountedRef.current) return;
     const token = loadAllGen.beginFresh();
     setLoading(true);
+    setMembersCursorStack([null]);
     try {
       const [metricsRes, membersRes, signalsRes, auditRes, sessionsRes] = await Promise.allSettled([
         api<OpsMetrics>("/ops/metrics"),
-        loadMembers(appliedMembersSearch),
-        api<unknown>("/admin/fraud/signals"),
-        api<unknown>("/admin/audit-events"),
+        loadMembersPage(appliedMembersSearch, 1, null),
+        api<unknown>("/admin/fraud/signals?limit=200"),
+        api<unknown>("/admin/audit-events?limit=200"),
         api<unknown>("/auth/sessions"),
       ]);
       if (!mountedRef.current || !loadAllGen.isCurrent(token)) return;
@@ -354,7 +416,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
     } finally {
       if (mountedRef.current && loadAllGen.isCurrent(token)) setLoading(false);
     }
-  }, [loadAllGen, notify, loadMembers, appliedMembersSearch]);
+  }, [loadAllGen, notify, loadMembersPage, appliedMembersSearch]);
 
   const handleMembersSearchSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -366,7 +428,8 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
       return;
     }
     try {
-      await loadMembers(nextQuery);
+      setMembersCursorStack([null]);
+      await loadMembersPage(nextQuery, 1, null);
     } catch (err) {
       if (mountedRef.current) notify({ kind: "error", text: formatError(err) });
     }
@@ -583,6 +646,9 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
   const capturedKopeks =
     metrics?.capturedKopeks ?? metrics?.capturedTotalKopeks ?? metrics?.payments?.capturedKopeks ?? metrics?.revenueKopeks ?? 0;
 
+  const isSelfMember = (member: AdminMember): boolean =>
+    Boolean(currentUserId && getMemberId(member) === currentUserId);
+
   const memberColumns: DataTableColumn<AdminMember>[] = [
     { key: "phone", header: "Телефон", render: (member) => <span className="mono">{member.phone}</span> },
     { key: "name", header: "Имя", render: (member) => member.displayName || "—" },
@@ -605,9 +671,9 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
         ) : (
           <div className="row row--tight">
             {member.roles.map((role) => (
-              <span key={role} className="row row--tight">
+              <span key={role} className="inline-nowrap">
                 <Badge tone="info">{stateLabel(ROLE_LABELS, role)}</Badge>
-                {canAdminWrite && (
+                {canAdminWrite && !isSelfMember(member) && (
                   <IconButton
                     size="sm"
                     label={`Отозвать роль ${stateLabel(ROLE_LABELS, role)} у ${member.phone}`}
@@ -627,28 +693,31 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
           {
             key: "actions",
             header: "Действия",
-            render: (member: AdminMember) => (
-              <div className="row row--tight">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  leadingIcon={<UserPlus size={14} aria-hidden="true" />}
-                  disabled={busy}
-                  onClick={() => openGrantRoleModal(member)}
-                >
-                  Выдать роль
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  leadingIcon={<UserCog size={14} aria-hidden="true" />}
-                  disabled={busy}
-                  onClick={() => openChangeStateModal(member)}
-                >
-                  Статус доступа
-                </Button>
-              </div>
-            ),
+            render: (member: AdminMember) =>
+              isSelfMember(member) ? (
+                <span className="muted">Текущая учётная запись (самоизменение запрещено)</span>
+              ) : (
+                <div className="row row--tight">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    leadingIcon={<UserPlus size={14} aria-hidden="true" />}
+                    disabled={busy}
+                    onClick={() => openGrantRoleModal(member)}
+                  >
+                    Выдать роль
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    leadingIcon={<UserCog size={14} aria-hidden="true" />}
+                    disabled={busy}
+                    onClick={() => openChangeStateModal(member)}
+                  >
+                    Статус доступа
+                  </Button>
+                </div>
+              ),
           },
         ]
       : []),
@@ -672,12 +741,18 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
     {
       key: "subject",
       header: "Субъект",
-      render: (signal) => (
-        <span className="row row--tight">
-          <span>{stateLabel(FRAUD_SUBJECT_LABELS, signal.subjectType)}</span>
-          {signal.subjectId ? <span className="muted mono">({signal.subjectId})</span> : null}
-        </span>
-      ),
+      render: (signal) => {
+        const publicNumber =
+          typeof signal.facts?.publicNumber === "string" && signal.facts.publicNumber
+            ? signal.facts.publicNumber
+            : null;
+        return (
+          <span className="row row--tight">
+            <span>{stateLabel(FRAUD_SUBJECT_LABELS, signal.subjectType)}</span>
+            {publicNumber ? <span className="mono">{publicNumber}</span> : null}
+          </span>
+        );
+      },
     },
     {
       key: "recommendation",
@@ -696,15 +771,38 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
     {
       key: "resource",
       header: "Ресурс",
-      render: (event) => (
-        <span className="row row--tight">
-          <span>{resourceTypeLabel(event.resourceType)}</span>
-          {event.resourceId ? <span className="mono muted-strong">{event.resourceId}</span> : null}
-        </span>
-      ),
+      render: (event) => {
+        const publicNumber =
+          (typeof event.metadata?.publicNumber === "string" && event.metadata.publicNumber) ||
+          (typeof event.scopeJson?.publicNumber === "string" && event.scopeJson.publicNumber) ||
+          null;
+        return (
+          <span className="row row--tight">
+            <span>{resourceTypeLabel(event.resourceType)}</span>
+            {publicNumber ? <span className="mono">{publicNumber}</span> : null}
+          </span>
+        );
+      },
     },
     { key: "reason", header: "Причина", render: (event) => event.reason || "—" },
   ];
+
+  const membersTotalPages = Math.max(
+    1,
+    Math.ceil((membersTotalCount ?? members.length) / ADMIN_PAGE_SIZE),
+  );
+  const signalsTotalPages = Math.max(1, Math.ceil(signals.length / ADMIN_PAGE_SIZE));
+  const safeSignalsPage = Math.min(signalsPage, signalsTotalPages);
+  const pagedSignals = signals.slice(
+    (safeSignalsPage - 1) * ADMIN_PAGE_SIZE,
+    safeSignalsPage * ADMIN_PAGE_SIZE,
+  );
+  const auditTotalPages = Math.max(1, Math.ceil(auditEvents.length / ADMIN_PAGE_SIZE));
+  const safeAuditPage = Math.min(auditPage, auditTotalPages);
+  const pagedAuditEvents = auditEvents.slice(
+    (safeAuditPage - 1) * ADMIN_PAGE_SIZE,
+    safeAuditPage * ADMIN_PAGE_SIZE,
+  );
 
   return (
     <div className="workspace-grid">
@@ -734,7 +832,7 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
           }
         />
         <StatGrid>
-          <StatTile label="Участники" value={membersTotalCount ?? members.length} />
+          <StatTile label="Участники" value={membersUnfilteredTotal ?? membersTotalCount ?? members.length} />
           <StatTile label="Сигналы антифрода" value={signals.length} />
           <StatTile label="Заказы в работе" value={activeOrdersCount} />
           <StatTile label="Открытые претензии" value={openClaimsCount} />
@@ -746,28 +844,36 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
             tone={metrics?.pendingOutbox ? "warn" : "default"}
           />
         </StatGrid>
-        <p className="muted">
-          Фоновый воркер разворачивает уведомления и освобождает просроченные брони слотов. Если он
-          не запущен, операции ниже выполняются вручную — они доступны только администратору.
-        </p>
-        <div className="button-row">
-          <Button
-            variant="secondary"
-            disabled={busy}
-            leadingIcon={<Bell size={16} aria-hidden="true" />}
-            onClick={() => void runOpsAction("outbox", "/ops/outbox/drain", "уведомлений доставлено")}
-          >
-            Доставить уведомления
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={busy}
-            leadingIcon={<TimerReset size={16} aria-hidden="true" />}
-            onClick={() => void runOpsAction("holds", "/ops/expire-holds", "просроченных броней освобождено")}
-          >
-            Освободить просроченные брони
-          </Button>
-        </div>
+        {canAdminWrite ? (
+          <>
+            <p className="muted">
+              Фоновый воркер разворачивает уведомления и освобождает просроченные брони слотов. Если он
+              не запущен, операции ниже выполняются вручную — они доступны только администратору.
+            </p>
+            <div className="button-row">
+              <Button
+                variant="secondary"
+                disabled={busy}
+                leadingIcon={<Bell size={16} aria-hidden="true" />}
+                onClick={() => void runOpsAction("outbox", "/ops/outbox/drain", "уведомлений доставлено")}
+              >
+                Доставить уведомления
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={busy}
+                leadingIcon={<TimerReset size={16} aria-hidden="true" />}
+                onClick={() => void runOpsAction("holds", "/ops/expire-holds", "просроченных броней освобождено")}
+              >
+                Освободить просроченные брони
+              </Button>
+            </div>
+          </>
+        ) : (
+          <p className="muted">
+            Режим только для чтения: запуск фоновых операций доступен только администратору платформы.
+          </p>
+        )}
       </Card>
 
       {/* 2. Управление участниками и RBAC */}
@@ -843,18 +949,15 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
               rowKey={(member) => getMemberRowKey(member)}
               caption="Участники платформы, их роли и статус доступа"
             />
-            {membersHasMore && (
-              <div className="button-row u-mt-12px">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={loading || membersRefreshing || membersLoadingMore || busy}
-                  onClick={() => void loadMoreMembers()}
-                >
-                  {membersLoadingMore ? "Загрузка…" : "Загрузить ещё"}
-                </Button>
-              </div>
-            )}
+            <PaginationControls
+              page={membersPage}
+              totalPages={membersTotalPages}
+              canPrev={membersPage > 1}
+              canNext={membersHasMore}
+              disabled={loading || membersRefreshing || busy}
+              onPrev={() => void handleMembersPrevPage()}
+              onNext={() => void handleMembersNextPage()}
+            />
           </>
         )}
       </Card>
@@ -982,12 +1085,23 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
             />
           )
         ) : (
-          <DataTable
-            columns={signalColumns}
-            rows={signals}
-            rowKey={(signal, index) => signal.id ?? `${signal.kind}-${signal.subjectType}-${index}`}
-            caption="Очередь сигналов антифрода с рекомендациями по проверке"
-          />
+          <>
+            <DataTable
+              columns={signalColumns}
+              rows={pagedSignals}
+              rowKey={(signal, index) => signal.id ?? `${signal.kind}-${signal.subjectType}-${index}`}
+              caption="Очередь сигналов антифрода с рекомендациями по проверке"
+            />
+            <PaginationControls
+              page={safeSignalsPage}
+              totalPages={signalsTotalPages}
+              canPrev={safeSignalsPage > 1}
+              canNext={safeSignalsPage < signalsTotalPages}
+              disabled={loading || busy}
+              onPrev={() => setSignalsPage((p) => Math.max(1, p - 1))}
+              onNext={() => setSignalsPage((p) => Math.min(signalsTotalPages, p + 1))}
+            />
+          </>
         )}
       </Card>
 
@@ -1019,12 +1133,23 @@ export function AdminWorkspace({ notify, roles = [] }: { notify: NotifyFn; roles
             />
           )
         ) : (
-          <DataTable
-            columns={auditColumns}
-            rows={auditEvents}
-            rowKey={(event, index) => event.id ?? `${event.action}-${event.occurredAt ?? index}`}
-            caption="Журнал аудита платформы"
-          />
+          <>
+            <DataTable
+              columns={auditColumns}
+              rows={pagedAuditEvents}
+              rowKey={(event, index) => event.id ?? `${event.action}-${event.occurredAt ?? index}`}
+              caption="Журнал аудита платформы"
+            />
+            <PaginationControls
+              page={safeAuditPage}
+              totalPages={auditTotalPages}
+              canPrev={safeAuditPage > 1}
+              canNext={safeAuditPage < auditTotalPages}
+              disabled={loading || busy}
+              onPrev={() => setAuditPage((p) => Math.max(1, p - 1))}
+              onNext={() => setAuditPage((p) => Math.min(auditTotalPages, p + 1))}
+            />
+          </>
         )}
       </Card>
 

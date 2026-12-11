@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   FileSpreadsheet,
+  FileText,
   Inbox,
   Package,
   PackageCheck,
@@ -22,13 +23,14 @@ import { createRequestGeneration, type RequestGeneration } from "./request-gener
 import { DocumentPrintModal } from "../components/DocumentPrintModal";
 import { ModalDialog } from "../components/ModalDialog";
 import {
-  ADJUSTMENT_STATE_LABELS,
   adjustmentStateTone,
   formatError,
   GARMENT_STATUS_LABELS,
   garmentStateTone,
   ORDER_STATE_LABELS,
   orderStateTone,
+  PARTNER_ACCRUAL_LINE_STATE_LABELS,
+  PARTNER_ADJUSTMENT_STATE_LABELS,
   PARTNER_INVOICE_STATE_LABELS,
   partnerInvoiceStateTone,
   stateLabel,
@@ -38,7 +40,7 @@ import { Button } from "../components/ui/Button";
 import { Card, CardHeader } from "../components/ui/Card";
 import { DataTable, type DataTableColumn } from "../components/ui/DataTable";
 import { EmptyState } from "../components/ui/EmptyState";
-import { Input, Select, Textarea } from "../components/ui/Field";
+import { Field, Input, Select, Textarea } from "../components/ui/Field";
 import { PageHeader } from "../components/ui/PageHeader";
 import { Reveal, Stagger } from "../components/ui/Reveal";
 import { StatGrid, StatTile } from "../components/ui/StatTile";
@@ -142,9 +144,17 @@ type PartnerInvoiceDto = {
 
 type PartnerAccrualsResponse = {
   partnerId: string | null;
+  partnerName?: string | null;
   accruals: AccrualItemDto[];
   invoices: PartnerInvoiceDto[];
+  totalKopeks?: number;
   estimatedTotalKopeks: number;
+};
+
+type CustodySealDto = {
+  id: string;
+  serialNumber: string;
+  state: string;
 };
 
 type ActualContainerDraft = {
@@ -166,17 +176,6 @@ const PROCESS_OPTIONS = [
   { value: "dry_clean", label: "Химчистка" },
   { value: "steam_press", label: "Отпаривание/глажка" },
 ] as const;
-
-/** Status of a single accrual line as the partner settlement sees it. */
-const ACCRUAL_LINE_STATE_LABELS: Record<string, string> = {
-  estimated: "Оценено",
-  pending: "Начислено",
-  accepted: "Принято",
-  credited: "Сторнировано",
-  matched: "Сверено",
-  discrepancy: "Расхождение",
-  disputed: "Оспорено",
-};
 
 const RECEIVING_STATES = new Set(["picked_up", "at_hub"]);
 const INSPECTION_STATES = new Set(["partner_received", "inspection", "awaiting_approval"]);
@@ -329,9 +328,11 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
   const [economyQcNote, setEconomyQcNote] = useState("");
   const [outboundContainerCode, setOutboundContainerCode] = useState("");
   const [outboundSealCode, setOutboundSealCode] = useState("");
+  const [availableSeals, setAvailableSeals] = useState<CustodySealDto[]>([]);
+  const [manualOutboundSeal, setManualOutboundSeal] = useState(false);
 
-  // Stage 4: Partner act print & invoice line dispute modal
-  const [printActId, setPrintActId] = useState<string | null>(null);
+  // Stage 4: Partner act / UPD print & invoice line dispute modal
+  const [printDoc, setPrintDoc] = useState<{ kind: "partner_act" | "upd_draft"; id: string } | null>(null);
   const [disputeLine, setDisputeLine] = useState<{ id: string; label: string } | null>(null);
   const [disputeReason, setDisputeReason] = useState("");
 
@@ -343,13 +344,15 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
     const token = generation.beginFresh();
     setLoading(true);
     try {
-      const [ws, acc] = await Promise.all([
+      const [ws, acc, sealsRes] = await Promise.all([
         api<PartnerWorkspaceResponse>("/partner/workspace"),
         api<PartnerAccrualsResponse>("/partner/accruals"),
+        api<{ seals: CustodySealDto[] }>("/custody/seals").catch(() => ({ seals: [] })),
       ]);
       if (!generation.isCurrent(token)) return;
       setWorkspace(ws);
       setAccruals(acc);
+      setAvailableSeals((sealsRes.seals ?? []).filter((s) => s.state === "available"));
       setSelectedOrderId((prev) => {
         if (prev && ws.orders.some((o) => o.orderId === prev)) return prev;
         return ws.orders[0]?.orderId ?? null;
@@ -399,6 +402,7 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
     setEconomyQcNote("");
     setOutboundContainerCode("");
     setOutboundSealCode("");
+    setManualOutboundSeal(false);
     setAdjustmentRub("");
     setAdjustmentReason("");
     setReturnReason("");
@@ -652,6 +656,7 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
           setEconomyQcNote("");
           setOutboundContainerCode("");
           setOutboundSealCode("");
+          setManualOutboundSeal(false);
         },
         economyBagPassed
           ? `ОТК заказа ${selectedOrder.publicNumber} пройден — готово к выдаче`
@@ -679,6 +684,7 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
         });
         setOutboundContainerCode("");
         setOutboundSealCode("");
+        setManualOutboundSeal(false);
       },
       `Результаты ОТК по заказу ${selectedOrder.publicNumber} сохранены`,
     );
@@ -725,7 +731,7 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
       key: "state",
       header: "Статус решения клиента",
       render: (adj) => (
-        <Badge tone={adjustmentStateTone(adj.state)}>{stateLabel(ADJUSTMENT_STATE_LABELS, adj.state)}</Badge>
+        <Badge tone={adjustmentStateTone(adj.state)}>{stateLabel(PARTNER_ADJUSTMENT_STATE_LABELS, adj.state)}</Badge>
       ),
     },
   ];
@@ -752,7 +758,8 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
           return <Badge tone="danger">Оспорено</Badge>;
         }
         if (line.status) {
-          return <Badge tone={partnerInvoiceStateTone(line.status)}>{ACCRUAL_LINE_STATE_LABELS[line.status] ?? "Начислено"}</Badge>;
+          const tone = line.status === "accepted" ? "ok" : line.status === "credited" ? "warn" : "neutral";
+          return <Badge tone={tone}>{stateLabel(PARTNER_ACCRUAL_LINE_STATE_LABELS, line.status)}</Badge>;
         }
         return <Badge tone="neutral">Начислено</Badge>;
       },
@@ -845,7 +852,9 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
         lede="Приёмка партий от курьера, осмотр технолога, контроль качества (ОТК) и расчёты с платформой"
         actions={
           <>
-            {accruals?.partnerId && <Badge tone="neutral">Партнёр: {accruals.partnerId}</Badge>}
+            {(accruals?.partnerId || accruals?.partnerName) && (
+              <Badge tone="neutral">Партнёр: {accruals.partnerName ?? "Фабрика-партнёр"}</Badge>
+            )}
             <Button
               variant="ghost"
               onClick={() => {
@@ -921,11 +930,7 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
                   subtitle={
                     <>
                       Создан: <span className="mono">{dt(selectedOrder.createdAt)}</span>
-                      {selectedOrder.manifestId && (
-                        <>
-                          {" · "}Манифест: <span className="mono">{selectedOrder.manifestId}</span>
-                        </>
-                      )}
+                      {" · "}Заказ <span className="mono">{selectedOrder.publicNumber}</span>
                     </>
                   }
                   actions={
@@ -1245,13 +1250,57 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
                       value={outboundContainerCode}
                       onChange={(e) => setOutboundContainerCode(e.target.value)}
                     />
-                    <Input
-                      label="Исходящая пломба (необязательно)"
-                      type="text"
-                      placeholder="Серийный номер пломбы для выдачи"
-                      value={outboundSealCode}
-                      onChange={(e) => setOutboundSealCode(e.target.value)}
-                    />
+                    <Field label="Исходящая пломба (необязательно)">
+                      {({ id }) =>
+                        availableSeals.length > 0 && !manualOutboundSeal ? (
+                          <select
+                            id={id}
+                            className="select"
+                            value={outboundSealCode}
+                            onChange={(e) => {
+                              if (e.target.value === "__manual__") {
+                                setManualOutboundSeal(true);
+                                setOutboundSealCode("");
+                              } else {
+                                setOutboundSealCode(e.target.value);
+                              }
+                            }}
+                          >
+                            <option value="">— Без пломбы —</option>
+                            {availableSeals.map((seal) => (
+                              <option key={seal.id} value={seal.serialNumber}>
+                                {seal.serialNumber}
+                              </option>
+                            ))}
+                            <option value="__manual__">Ввести вручную…</option>
+                          </select>
+                        ) : (
+                          <div className="row row--tight">
+                            <input
+                              id={id}
+                              className="input"
+                              type="text"
+                              placeholder="Серийный номер пломбы для выдачи"
+                              value={outboundSealCode}
+                              onChange={(e) => setOutboundSealCode(e.target.value)}
+                            />
+                            {availableSeals.length > 0 && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => {
+                                  setManualOutboundSeal(false);
+                                  setOutboundSealCode("");
+                                }}
+                              >
+                                Из списка
+                              </Button>
+                            )}
+                          </div>
+                        )
+                      }
+                    </Field>
                   </div>
 
                   {selectedOrder.garments.length === 0 ? (
@@ -1425,7 +1474,7 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
         <StatGrid>
           <StatTile
             label="Расчётная сумма оптовых начислений"
-            value={money(accruals?.estimatedTotalKopeks ?? 0)}
+            value={money(accruals?.totalKopeks ?? accruals?.estimatedTotalKopeks ?? 0)}
             tone="accent"
             icon={<Wallet size={16} aria-hidden="true" />}
           />
@@ -1501,10 +1550,17 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
                         <strong className="mono">{money(invTotal)}</strong>
                         <Button
                           variant="ghost"
-                          onClick={() => setPrintActId(inv.id)}
+                          onClick={() => setPrintDoc({ kind: "partner_act", id: inv.id })}
                           leadingIcon={<Printer size={16} aria-hidden="true" />}
                         >
                           Печать акта
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          onClick={() => setPrintDoc({ kind: "upd_draft", id: inv.id })}
+                          leadingIcon={<FileText size={16} aria-hidden="true" />}
+                        >
+                          Печать УПД
                         </Button>
                       </>
                     }
@@ -1624,12 +1680,12 @@ export function PartnerWorkspace({ notify, roles }: { notify: NotifyFn; roles?: 
         </form>
       </ModalDialog>
 
-      {/* Print partner act modal */}
+      {/* Print partner act / UPD modal */}
       <DocumentPrintModal
-        open={printActId !== null}
-        kind="partner_act"
-        id={printActId}
-        onClose={() => setPrintActId(null)}
+        open={printDoc !== null}
+        kind={printDoc?.kind ?? "partner_act"}
+        id={printDoc?.id ?? null}
+        onClose={() => setPrintDoc(null)}
       />
     </div>
   );

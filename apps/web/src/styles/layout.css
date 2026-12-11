@@ -49,6 +49,16 @@
     min-block-size: 0;
   }
 
+  .app-frame--auth {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-frame--auth .rail,
+  .app-frame--auth .rail-toggle,
+  .app-frame--auth .rail-backdrop {
+    display: none;
+  }
+
   .app-main {
     min-inline-size: 0;
     display: flex;
@@ -115,6 +125,10 @@
     font-size: var(--text-xs);
     color: var(--ink-inverse-faint);
     letter-spacing: 0.01em;
+  }
+
+  .rail__close {
+    display: none;
   }
 
   .rail__section-label {
@@ -495,6 +509,24 @@
 
     .rail-toggle {
       display: inline-flex;
+    }
+
+    .rail__close {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: 36px;
+      block-size: 36px;
+      margin-inline-start: auto;
+      flex: none;
+      border-radius: var(--radius-sm);
+      color: var(--ink-inverse-muted);
+      border: 1px solid var(--border-inverse);
+    }
+
+    .rail__close:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--ink-inverse);
     }
 
     /* The role badges are dropped on phones so the title of the workspace

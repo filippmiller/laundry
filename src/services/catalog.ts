@@ -1,8 +1,51 @@
-import { and, desc, eq, gt, gte, isNull, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, or } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { buildings, cities, serviceWindows, services, tariffPlans, tariffVersions } from "../db/schema.js";
+import { buildings, cities, entrances, serviceWindows, services, tariffPlans, tariffVersions } from "../db/schema.js";
 import { assertRole, type Principal, ROLE_GROUPS } from "../core/context.js";
 import { errors } from "../core/errors.js";
+
+export async function listBuildings(db: Db, principal: Principal) {
+  assertRole(principal, ...ROLE_GROUPS.customer, ...ROLE_GROUPS.dispatcher);
+  const buildingRows = await db.select({
+    id: buildings.id,
+    address: buildings.address,
+    cityId: cities.id,
+    city: cities.name,
+    timezone: buildings.timezone,
+  }).from(buildings)
+    .innerJoin(cities, eq(buildings.cityId, cities.id))
+    .where(and(
+      eq(buildings.organizationId, principal.organizationId),
+      eq(buildings.active, "true"),
+    ))
+    .orderBy(asc(buildings.address));
+
+  if (buildingRows.length === 0) return [];
+  const buildingIds = buildingRows.map(b => b.id);
+  const entranceRows = await db.select({
+    id: entrances.id,
+    buildingId: entrances.buildingId,
+    label: entrances.label,
+  }).from(entrances)
+    .innerJoin(buildings, eq(buildings.id, entrances.buildingId))
+    .where(and(
+      eq(buildings.organizationId, principal.organizationId),
+      inArray(entrances.buildingId, buildingIds),
+    ))
+    .orderBy(asc(entrances.label));
+
+  const entrancesByBuilding = new Map<string, Array<{ id: string; label: string }>>();
+  for (const e of entranceRows) {
+    const list = entrancesByBuilding.get(e.buildingId) ?? [];
+    list.push({ id: e.id, label: e.label });
+    entrancesByBuilding.set(e.buildingId, list);
+  }
+
+  return buildingRows.map(b => ({
+    ...b,
+    entrances: entrancesByBuilding.get(b.id) ?? [],
+  }));
+}
 
 export async function listServices(db: Db, principal: Principal) {
   assertRole(principal, ...ROLE_GROUPS.customer, ...ROLE_GROUPS.dispatcher, ...ROLE_GROUPS.partner);
@@ -26,7 +69,17 @@ export async function resolveAddress(db: Db, principal: Principal, buildingId: s
     .where(and(eq(buildings.id, buildingId), eq(buildings.organizationId, principal.organizationId)))
     .limit(1);
   if (!row) throw errors.notFound("building");
-  return row;
+  const entranceRows = await db.select({
+    id: entrances.id,
+    label: entrances.label,
+  }).from(entrances)
+    .innerJoin(buildings, eq(buildings.id, entrances.buildingId))
+    .where(and(
+      eq(buildings.organizationId, principal.organizationId),
+      eq(entrances.buildingId, buildingId),
+    ))
+    .orderBy(asc(entrances.label));
+  return { ...row, entrances: entranceRows };
 }
 
 export async function listWindows(

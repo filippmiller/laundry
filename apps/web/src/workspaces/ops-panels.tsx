@@ -7,8 +7,10 @@ import {
   escalationStateTone,
   FISCAL_STATE_LABELS,
   formatError,
+  MANIFEST_STATE_LABELS,
   ORDER_STATE_LABELS,
   orderStateTone,
+  providerLabel,
   stateLabel,
 } from "../labels";
 import { type EscalationCapabilities } from "./escalation-capabilities";
@@ -141,6 +143,7 @@ export function PickupQueuePanel({
 type FiscalReceiptRow = {
   id: string;
   invoiceId: string;
+  invoiceNumber?: string | null;
   state: string;
   provider: string;
   providerRequestId: string | null;
@@ -231,13 +234,13 @@ export function FiscalReceiptsPanel({
               <tbody>
                 {rows.map(row => (
                   <tr key={row.id}>
-                    <td className="mono">{row.invoiceId.slice(0, 8)}</td>
+                    <td className="mono">{row.invoiceNumber ?? row.invoiceId.slice(0, 8)}</td>
                     <td>
                       <Badge tone={row.state === "registered" ? "ok" : row.state === "failed" ? "danger" : "neutral"}>
                         {stateLabel(FISCAL_STATE_LABELS, row.state)}
                       </Badge>
                     </td>
-                    <td>{row.provider}</td>
+                    <td>{providerLabel(row.provider)}</td>
                     <td className="muted">{row.error ?? "—"}</td>
                     <td className="mono">{dt(row.createdAt)}</td>
                   </tr>
@@ -258,16 +261,11 @@ export function FiscalReceiptsPanel({
 type ExpectedReceiptRow = {
   manifestId: string;
   orderId: string;
+  publicNumber?: string | null;
+  orderPublicNumber?: string | null;
   weightGrams: number;
   state: string;
   createdAt: string;
-};
-
-const MANIFEST_STATE_LABELS: Record<string, string> = {
-  created: "Ожидает приёмки",
-  received: "Принят",
-  discrepancy: "Расхождение",
-  cancelled: "Отменён",
 };
 
 /**
@@ -333,7 +331,6 @@ export function ExpectedReceiptsPanel({
           <table className="clean-table">
             <thead>
               <tr>
-                <th>Манифест</th>
                 <th>Заказ</th>
                 <th>Вес</th>
                 <th>Состояние</th>
@@ -343,8 +340,7 @@ export function ExpectedReceiptsPanel({
             <tbody>
               {rows.map(row => (
                 <tr key={row.manifestId}>
-                  <td className="mono">{row.manifestId.slice(0, 8)}</td>
-                  <td className="mono">{row.orderId.slice(0, 8)}</td>
+                  <td className="mono">{row.publicNumber ?? row.orderPublicNumber ?? "—"}</td>
                   <td className="mono">{(row.weightGrams / 1000).toFixed(2)} кг</td>
                   <td>{stateLabel(MANIFEST_STATE_LABELS, row.state)}</td>
                   <td className="mono">{dt(row.createdAt)}</td>

@@ -56,6 +56,7 @@ import {
   formatError,
   GARMENT_STATUS_LABELS,
   INVOICE_STATE_LABELS,
+  NOTIFICATION_CHANNEL_LABELS,
   NOTIFICATION_LABELS,
   ORDER_STATE_LABELS,
   orderStateTone,
@@ -150,6 +151,8 @@ type OrderDetailDto = {
   id: string;
   publicNumber: string;
   lifecycleState: string;
+  paymentState?: string | null;
+  tariffTier?: "economy" | "protected" | null;
   version: number;
   customerId: string;
   addressId?: string | null;
@@ -234,6 +237,7 @@ type AddressDto = {
   id: string;
   buildingId: string;
   entranceId: string | null;
+  entranceLabel?: string | null;
   apartment: string | null;
   notes: string | null;
   buildingAddress: string;
@@ -285,11 +289,24 @@ const TIER_OPTIONS = [
   { value: "protected" as const, label: "Защищённый" },
 ];
 
+const PHYSICAL_CLAIM_TYPES = new Set([
+  "damage",
+  "missing_item",
+  "missing",
+  "not_returned",
+  "quality_issue",
+  "quality",
+]);
+
 const CLAIM_TYPE_OPTIONS = [
-  { value: "damage", label: "Повреждение вещи" },
-  { value: "missing", label: "Недостача" },
-  { value: "quality", label: "Качество обработки" },
-  { value: "other", label: "Другое" },
+  { value: "damage", label: CLAIM_TYPE_LABELS.damage, physical: true },
+  { value: "missing_item", label: CLAIM_TYPE_LABELS.missing_item, physical: true },
+  { value: "not_returned", label: CLAIM_TYPE_LABELS.not_returned, physical: true },
+  { value: "quality_issue", label: CLAIM_TYPE_LABELS.quality_issue, physical: true },
+  { value: "billing", label: CLAIM_TYPE_LABELS.billing, physical: false },
+  { value: "delay", label: CLAIM_TYPE_LABELS.delay, physical: false },
+  { value: "service_quality", label: CLAIM_TYPE_LABELS.service_quality, physical: false },
+  { value: "other", label: CLAIM_TYPE_LABELS.other, physical: false },
 ];
 
 const UNIT_LABELS: Record<string, string> = {
@@ -331,27 +348,38 @@ function isWindowClosed(window: WindowDto, now: number): boolean {
  * The last quote is remembered by id only. The quote itself is an immutable server-side snapshot,
  * so the customer can come back to the very same calculation and support can open it by id.
  */
-const LAST_QUOTE_KEY = "laundry.lastQuoteId";
+const LAST_QUOTE_KEY_PREFIX = "laundry.lastQuoteId";
 
-function readLastQuoteId(): string | null {
+function lastQuoteStorageKey(actorScope?: string | null): string | null {
+  if (!actorScope) return null;
+  return `${LAST_QUOTE_KEY_PREFIX}:${actorScope}`;
+}
+
+function readLastQuoteId(actorScope?: string | null): string | null {
+  const key = lastQuoteStorageKey(actorScope);
+  if (!key) return null;
   try {
-    return window.localStorage.getItem(LAST_QUOTE_KEY);
+    return window.localStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function rememberQuoteId(id: string): void {
+function rememberQuoteId(id: string, actorScope?: string | null): void {
+  const key = lastQuoteStorageKey(actorScope);
+  if (!key) return;
   try {
-    window.localStorage.setItem(LAST_QUOTE_KEY, id);
+    window.localStorage.setItem(key, id);
   } catch {
     // A browser that refuses local storage still works — the quote is simply not offered again.
   }
 }
 
-function forgetQuoteId(): void {
+function forgetQuoteId(actorScope?: string | null): void {
+  const key = lastQuoteStorageKey(actorScope);
+  if (!key) return;
   try {
-    window.localStorage.removeItem(LAST_QUOTE_KEY);
+    window.localStorage.removeItem(key);
   } catch {
     // Same as above: nothing to clean up.
   }
@@ -415,7 +443,15 @@ async function fetchNotificationsPage(
   return { items, totalUnread, nextCursor, hasMore };
 }
 
-export function CustomerWorkspace({ demo, notify }: { demo: DemoConfig | null; notify: NotifyFn }) {
+export function CustomerWorkspace({
+  demo,
+  notify,
+  actorScope,
+}: {
+  demo: DemoConfig | null;
+  notify: NotifyFn;
+  actorScope?: string;
+}) {
   const tabsId = useId();
   // The open section is part of the URL: a reload keeps it, a colleague can open the same view,
   // and the Back button returns to the previous section instead of leaving the application.
@@ -544,7 +580,7 @@ export function CustomerWorkspace({ demo, notify }: { demo: DemoConfig | null; n
       />
 
       <TabPanel idPrefix={tabsId} id="new" active={activeTab === "new"}>
-        <NewOrderTab demo={demo} notify={notify} repeat={repeat} onOpenAddresses={() => setActiveTab("addresses")} />
+        <NewOrderTab demo={demo} notify={notify} actorScope={actorScope} repeat={repeat} onOpenAddresses={() => setActiveTab("addresses")} />
       </TabPanel>
       <TabPanel idPrefix={tabsId} id="my" active={activeTab === "my"}>
         <MyOrdersTab demo={demo} notify={notify} onRepeat={(orderId) => void handleRepeat(orderId)} />
@@ -578,11 +614,13 @@ export function CustomerWorkspace({ demo, notify }: { demo: DemoConfig | null; n
 function NewOrderTab({
   demo,
   notify,
+  actorScope,
   repeat,
   onOpenAddresses,
 }: {
   demo: DemoConfig | null;
   notify: NotifyFn;
+  actorScope?: string;
   repeat: RepeatDto | null;
   onOpenAddresses: () => void;
 }) {
@@ -686,6 +724,18 @@ function NewOrderTab({
   const holdExpired = [pickupHold, deliveryHold].some((hold) => hold && new Date(hold.expiresAt).getTime() <= now);
   const invoice = finance?.invoice ?? null;
   const hasPayableInvoice = Boolean(invoice && invoice.state === "open" && invoice.totalKopeks > 0);
+  const hasSupplementalUnbilled = Boolean(order && invoice && order.totalKopeks > invoice.totalKopeks);
+  const hasActiveOrPaidInvoice = Boolean(invoice && (invoice.state === "open" || invoice.state === "paid"));
+  const canCreateInvoice = Boolean(
+    order &&
+    !["cancelled", "closed"].includes(order.lifecycleState) &&
+    (!hasActiveOrPaidInvoice || hasSupplementalUnbilled),
+  );
+  const isOrderPaid = Boolean(
+    invoice?.state === "paid" ||
+    order?.paymentState === "paid" ||
+    (!hasSupplementalUnbilled && finance?.payments.some((payment) => payment.state === "captured")),
+  );
 
   // A single ticker keeps the quote/hold expiry honest without polling the server.
   useEffect(() => {
@@ -696,8 +746,11 @@ function NewOrderTab({
   // Offer the previous calculation back to the customer instead of making them start over.
   useEffect(() => {
     let cancelled = false;
-    const storedId = readLastQuoteId();
-    if (!storedId) return;
+    const storedId = readLastQuoteId(actorScope);
+    if (!storedId) {
+      setLastQuote(null);
+      return;
+    }
     api<QuoteDto>(`/quotes/${encodeURIComponent(storedId)}`)
       .then(stored => {
         if (!cancelled) setLastQuote(stored);
@@ -706,13 +759,13 @@ function NewOrderTab({
         // The quote expired or was never created on this account: forget it quietly.
         if (!cancelled) {
           setLastQuote(null);
-          forgetQuoteId();
+          forgetQuoteId(actorScope);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [actorScope]);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -948,7 +1001,7 @@ function NewOrderTab({
       setQuote(created);
       setQuoteFingerprint(requestFingerprint);
       // Remember the id so the customer can come back to this exact calculation.
-      rememberQuoteId(created.id);
+      rememberQuoteId(created.id, actorScope);
       setLastQuote(created);
       setPickupHold(null);
       setDeliveryHold(null);
@@ -1178,7 +1231,13 @@ function NewOrderTab({
         method: "POST",
         body: { orderId: order.id, amountKopeks: invoice.totalKopeks },
       });
-      await loadFinance(order.id);
+      const [refreshedOrder] = await Promise.all([
+        api<OrderDetailDto>(`/orders/${order.id}`).catch(() => null),
+        loadFinance(order.id),
+      ]);
+      if (refreshedOrder && mountedRef.current) {
+        setOrder(refreshedOrder);
+      }
       notify({ kind: "ok", text: "Тестовый платёж зафиксирован в демо-провайдере" });
     } catch (err) {
       notify({ kind: "error", text: errorText(err) });
@@ -1584,7 +1643,7 @@ function NewOrderTab({
               </>
             )}
             <p className="muted u-mt-8px">
-              Тариф версии <span className="mono">{quote.tariffVersionId}</span> · расчёт действителен до{" "}
+              Тариф «{stateLabel(TIER_LABELS, quote.lines.find((line) => line.kind === "service")?.tier ?? tier)}» · расчёт действителен до{" "}
               <span className="mono">{dt(quote.expiresAt)}</span>
               {quoteExpired ? " · срок действия истёк, запросите новый расчёт" : ""}
             </p>
@@ -1595,18 +1654,24 @@ function NewOrderTab({
           <>
             <h4 className="section-title">Бронирование слотов</h4>
             <div className="data-list">
-              {pickupHold && (
-                <div className="data-row">
-                  <span>Забор · резерв <span className="mono">{pickupHold.reservationId.slice(0, 8)}</span></span>
-                  <span className="mono">{dt(pickupHold.expiresAt)}</span>
-                </div>
-              )}
-              {deliveryHold && (
-                <div className="data-row">
-                  <span>Доставка · резерв <span className="mono">{deliveryHold.reservationId.slice(0, 8)}</span></span>
-                  <span className="mono">{dt(deliveryHold.expiresAt)}</span>
-                </div>
-              )}
+              {pickupHold && (() => {
+                const pickupWin = pickupWindows.find((w) => w.id === pickupHold.windowId);
+                return (
+                  <div className="data-row">
+                    <span>Окно забора забронировано{pickupWin ? ` · ${windowLabel(pickupWin)}` : ""}</span>
+                    <span className="mono">{dt(pickupHold.expiresAt)}</span>
+                  </div>
+                );
+              })()}
+              {deliveryHold && (() => {
+                const deliveryWin = deliveryWindows.find((w) => w.id === deliveryHold.windowId);
+                return (
+                  <div className="data-row">
+                    <span>Окно доставки забронировано{deliveryWin ? ` · ${windowLabel(deliveryWin)}` : ""}</span>
+                    <span className="mono">{dt(deliveryHold.expiresAt)}</span>
+                  </div>
+                );
+              })()}
             </div>
             {holdExpired && (
               <div className="alert-banner">Срок брони истёк — слоты нужно забронировать заново.</div>
@@ -1621,9 +1686,12 @@ function NewOrderTab({
             <h3 className="panel-title u-m-0px">
               Заказ <span className="mono">{order.publicNumber}</span>
             </h3>
-            <Badge tone={orderStateTone(order.lifecycleState)}>
-              {stateLabel(ORDER_STATE_LABELS, order.lifecycleState)}
-            </Badge>
+            <div className="row row--tight">
+              <Badge tone={orderStateTone(order.lifecycleState)}>
+                {stateLabel(ORDER_STATE_LABELS, order.lifecycleState)}
+              </Badge>
+              {isOrderPaid ? <Badge tone="ok">Оплачен</Badge> : null}
+            </div>
           </div>
           <div className="line-item total">
             <span>Сумма заказа по счёту прайса</span>
@@ -1631,23 +1699,29 @@ function NewOrderTab({
           </div>
 
           <div className="button-row">
-            <button type="button" className="secondary" disabled={isBusy} onClick={() => void handleInvoice()}>
-              <FileText size={16} aria-hidden="true" />
-              <span>Сформировать счёт</span>
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={isBusy || !hasPayableInvoice}
-              onClick={() => void handlePay()}
-            >
-              <CreditCard size={16} aria-hidden="true" />
-              <span>Оплатить (тестовый платёж)</span>
-            </button>
+            {canCreateInvoice && (
+              <button type="button" className="secondary" disabled={isBusy} onClick={() => void handleInvoice()}>
+                <FileText size={16} aria-hidden="true" />
+                <span>Сформировать счёт</span>
+              </button>
+            )}
+            {invoice?.state === "paid" && !hasPayableInvoice ? (
+              <Badge tone="ok">Оплачен</Badge>
+            ) : (
+              <button
+                type="button"
+                className="primary"
+                disabled={isBusy || !hasPayableInvoice}
+                onClick={() => void handlePay()}
+              >
+                <CreditCard size={16} aria-hidden="true" />
+                <span>Оплатить (тестовый платёж)</span>
+              </button>
+            )}
           </div>
 
           <p className="muted u-mt-8px">
-            Платёж выполняет демо-провайдер «fake»: реальных списаний не происходит, фискальный чек не выдаётся.
+            Тестовый платёжный шлюз (демо-режим): реальных списаний не происходит.
           </p>
 
           {finance && (
@@ -1725,6 +1799,9 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
     Record<string, { ids: string[]; uploadingCount: number; hasError: boolean }>
   >({});
   const [claimEvidenceRefreshKey, setClaimEvidenceRefreshKey] = useState(0);
+  const [claimResetKey, setClaimResetKey] = useState(0);
+  const [claimSubmittedBanner, setClaimSubmittedBanner] = useState(false);
+  const [lockedClaimAssets, setLockedClaimAssets] = useState<Array<{ id: string; mimeType: string; sizeBytes: number; createdAt?: string }>>([]);
   const [storeUploadTick, setStoreUploadTick] = useState(0);
 
   useEffect(() => {
@@ -1790,7 +1867,7 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
       }
     }
     if (orderBuildingId) {
-      const label = map.get(orderBuildingId) ?? `Дом заказа (${orderBuildingId.slice(0, 8)})`;
+      const label = map.get(orderBuildingId) ?? "Дом заказа";
       return [{ id: orderBuildingId, label }];
     }
     return [];
@@ -1798,6 +1875,18 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
 
   const invoice = finance?.invoice ?? null;
   const hasPayableInvoice = Boolean(invoice && invoice.state === "open" && invoice.totalKopeks > 0);
+  const hasSupplementalUnbilled = Boolean(detail && invoice && detail.totalKopeks > invoice.totalKopeks);
+  const hasActiveOrPaidInvoice = Boolean(invoice && (invoice.state === "open" || invoice.state === "paid"));
+  const canCreateInvoice = Boolean(
+    detail &&
+    !["cancelled", "closed"].includes(detail.lifecycleState) &&
+    (!hasActiveOrPaidInvoice || hasSupplementalUnbilled),
+  );
+  const isOrderPaid = Boolean(
+    invoice?.state === "paid" ||
+    detail?.paymentState === "paid" ||
+    (!hasSupplementalUnbilled && finance?.payments.some((payment) => payment.state === "captured")),
+  );
   const orderClaims = useMemo(
     () => claims.filter((claim) => claim.orderId === selectedId),
     [claims, selectedId],
@@ -1939,6 +2028,8 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
     setFinance(null);
     setTimeline([]);
     setDetailError(null);
+    setClaimSubmittedBanner(false);
+    setLockedClaimAssets([]);
     if (!selectedId) {
       return;
     }
@@ -2198,6 +2289,8 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
             setClaimDescription("");
             setClaimGarments([]);
             setClaimEvidenceRefreshKey((key) => key + 1);
+            setClaimResetKey((key) => key + 1);
+            setClaimSubmittedBanner(true);
           }
           setClaimEvidenceByOwner((prev) => ({
             ...prev,
@@ -2284,11 +2377,53 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
   };
 
   const isBusy = busy !== null;
-  const canCancel = detail ? !["cancelled", "closed", "delivered"].includes(detail.lifecycleState) : false;
+  const canCancel = Boolean(detail && ["draft", "confirmed", "scheduled"].includes(detail.lifecycleState));
   const canSchedule = detail?.lifecycleState === "confirmed";
   const canReschedule = detail?.lifecycleState === "scheduled";
   const canBookSlots = canSchedule || canReschedule;
   const canReview = detail ? ["delivered", "closed"].includes(detail.lifecycleState) : false;
+  const physicalClaimsBlocked = Boolean(
+    detail && ["draft", "confirmed", "scheduled", "pickup_assigned", "cancelled"].includes(detail.lifecycleState),
+  );
+
+  useEffect(() => {
+    if (physicalClaimsBlocked && PHYSICAL_CLAIM_TYPES.has(claimType)) {
+      setClaimType("service_quality");
+    }
+  }, [physicalClaimsBlocked, claimType]);
+
+  useEffect(() => {
+    if (!detail || detail.id !== selectedId || orderClaims.length === 0) {
+      setLockedClaimAssets([]);
+      return;
+    }
+    let cancelled = false;
+    api<unknown>(`/evidence/order/${encodeURIComponent(detail.id)}`)
+      .then((res) => {
+        if (cancelled) return;
+        const rows = Array.isArray(res)
+          ? res
+          : res && typeof res === "object" && Array.isArray((res as Record<string, unknown>).assets)
+            ? ((res as Record<string, unknown>).assets as Array<Record<string, unknown>>)
+            : [];
+        const locked = rows
+          .filter((row) => row.status === "legal_hold" && (row.purpose === "claim_evidence" || row.purpose === "claim" || row.purpose === "claim_photo"))
+          .map((row) => ({
+            id: String(row.id ?? row.evidenceId ?? ""),
+            mimeType: String(row.mimeType ?? "Файл"),
+            sizeBytes: Number(row.sizeBytes ?? 0),
+            createdAt: typeof row.createdAt === "string" ? row.createdAt : undefined,
+          }))
+          .filter((item) => item.id.length > 0);
+        setLockedClaimAssets(locked);
+      })
+      .catch(() => {
+        if (!cancelled) setLockedClaimAssets([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [detail, selectedId, orderClaims.length, claimEvidenceRefreshKey]);
   const openReschedulePickup = useMemo(
     () => reschedulePickupWindows.filter((window) => !isWindowClosed(window, Date.now())),
     [reschedulePickupWindows],
@@ -2377,9 +2512,12 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
               <h3 className="panel-title u-m-0px" tabIndex={-1}>
                 Заказ <span className="mono">{detail.publicNumber}</span>
               </h3>
-              <Badge tone={orderStateTone(detail.lifecycleState)}>
-                {stateLabel(ORDER_STATE_LABELS, detail.lifecycleState)}
-              </Badge>
+              <div className="row row--tight">
+                <Badge tone={orderStateTone(detail.lifecycleState)}>
+                  {stateLabel(ORDER_STATE_LABELS, detail.lifecycleState)}
+                </Badge>
+                {isOrderPaid ? <Badge tone="ok">Оплачен</Badge> : null}
+              </div>
             </div>
             <div className="line-item total">
               <span>Сумма заказа</span>
@@ -2390,19 +2528,25 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
             )}
 
             <div className="button-row">
-              <button
-                type="button"
-                className="secondary"
-                disabled={isBusy || ["cancelled", "closed"].includes(detail.lifecycleState)}
-                onClick={() => void handleInvoice()}
-              >
-                <FileText size={16} aria-hidden="true" />
-                <span>Сформировать счёт</span>
-              </button>
-              <button type="button" className="primary" disabled={isBusy || !hasPayableInvoice} onClick={() => void handlePay()}>
-                <CreditCard size={16} aria-hidden="true" />
-                <span>Оплатить (тестовый платёж)</span>
-              </button>
+              {canCreateInvoice && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={isBusy}
+                  onClick={() => void handleInvoice()}
+                >
+                  <FileText size={16} aria-hidden="true" />
+                  <span>Сформировать счёт</span>
+                </button>
+              )}
+              {invoice?.state === "paid" && !hasPayableInvoice ? (
+                <Badge tone="ok">Оплачен</Badge>
+              ) : (
+                <button type="button" className="primary" disabled={isBusy || !hasPayableInvoice} onClick={() => void handlePay()}>
+                  <CreditCard size={16} aria-hidden="true" />
+                  <span>Оплатить (тестовый платёж)</span>
+                </button>
+              )}
               {invoice?.id && (
                 <button
                   type="button"
@@ -2455,24 +2599,28 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
               </button>
             </div>
 
-            <div className="field u-mt-14px">
-              <label htmlFor={`${uid}-cancel-reason`}>Причина отмены заказа</label>
-              <input
-                id={`${uid}-cancel-reason`}
-                type="text"
-                value={cancelReason}
-                onChange={(event) => setCancelReason(event.target.value)}
-                placeholder="Например, передумал(а) заказывать"
-              />
-            </div>
-            <div className="button-row">
-              <button type="button" className="danger-btn" disabled={isBusy || !canCancel} onClick={() => void handleCancel()}>
-                <Trash2 size={16} aria-hidden="true" />
-                <span>Отменить заказ</span>
-              </button>
-            </div>
+            {canCancel && (
+              <>
+                <div className="field u-mt-14px">
+                  <label htmlFor={`${uid}-cancel-reason`}>Причина отмены заказа</label>
+                  <input
+                    id={`${uid}-cancel-reason`}
+                    type="text"
+                    value={cancelReason}
+                    onChange={(event) => setCancelReason(event.target.value)}
+                    placeholder="Например, передумал(а) заказывать"
+                  />
+                </div>
+                <div className="button-row">
+                  <button type="button" className="danger-btn" disabled={isBusy} onClick={() => void handleCancel()}>
+                    <Trash2 size={16} aria-hidden="true" />
+                    <span>Отменить заказ</span>
+                  </button>
+                </div>
+              </>
+            )}
 
-            {detail.handoffCode && (
+            {detail.handoffCode && ["confirmed", "scheduled", "pickup_assigned"].includes(detail.lifecycleState) && (
               <div className="pin-box">
                 <QrCodeBadge value={detail.qrPayload ?? detail.handoffCode} label="QR-код передачи заказа" />
                 <div>
@@ -2504,7 +2652,11 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
               </>
             )}
             {detail.garments.length === 0 ? (
-              <p className="muted">Поштучный учёт вещей по этому заказу не ведётся (эконом-тариф).</p>
+              (detail.declaredItems?.length ?? 0) > 0 || detail.tariffTier === "protected" ? (
+                <p className="muted">Поштучная опись с бирками появится после приёмки вещей курьером.</p>
+              ) : (
+                <p className="muted">Поштучный учёт вещей по этому заказу не ведётся (эконом-тариф).</p>
+              )
             ) : (
               <div className="table-wrap">
                 <table className="clean-table">
@@ -2682,93 +2834,148 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
                 ))}
               </div>
             )}
+            {lockedClaimAssets.length > 0 && (
+              <div className="u-mt-12px">
+                <h4 className="section-title">Прикреплённые доказательства по претензиям</h4>
+                <div className="data-list">
+                  {lockedClaimAssets.map((asset) => (
+                    <div className="data-row" key={asset.id}>
+                      <span>
+                        <Badge tone="warn">Юр. удержание</Badge>{" "}
+                        <span className="muted">{asset.mimeType}</span>
+                      </span>
+                      <a
+                        className="ghost btn--sm"
+                        href={`/api/v1/evidence/${asset.id}/content`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Открыть
+                      </a>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <p className="muted u-mt-8px">
               Согласование компенсации по претензии не означает фактический возврат средств: возвраты
               показываются отдельными операциями в разделе «Финансы заказа».
             </p>
 
-            <div className="grid-two u-mt-12px">
-              <div className="field">
-                <label htmlFor={`${uid}-claim-type`}>Тип претензии</label>
-                <select id={`${uid}-claim-type`} value={claimType} onChange={(event) => setClaimType(event.target.value)}>
-                  {CLAIM_TYPE_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>{option.label}</option>
-                  ))}
-                </select>
+            {claimSubmittedBanner ? (
+              <div className="notice ok u-mt-12px">
+                <span>
+                  Претензия отправлена. Прикреплённые доказательства зафиксированы под юридическим удержанием.
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setClaimSubmittedBanner(false);
+                    setClaimResetKey((key) => key + 1);
+                  }}
+                >
+                  Открыть ещё одну претензию
+                </Button>
               </div>
-              <div className="field">
-                <label htmlFor={`${uid}-claim-description`}>Описание проблемы</label>
-                <textarea
-                  id={`${uid}-claim-description`}
-                  value={claimDescription}
-                  onChange={(event) => setClaimDescription(event.target.value)}
-                />
-              </div>
-            </div>
-
-            {detail.garments.length > 0 && (
-              <fieldset className="fieldset">
-                <legend className="muted">Вещи по претензии (необязательно)</legend>
-                {detail.garments.map((garment) => (
-                  <label className="check-row" key={garment.id}>
-                    <input
-                      type="checkbox"
-                      checked={claimGarments.includes(garment.id)}
-                      onChange={(event) =>
-                        setClaimGarments((prev) =>
-                          event.target.checked
-                            ? [...prev, garment.id]
-                            : prev.filter((id) => id !== garment.id),
-                        )
-                      }
+            ) : (
+              <>
+                <div className="grid-two u-mt-12px">
+                  <div className="field">
+                    <label htmlFor={`${uid}-claim-type`}>Тип претензии</label>
+                    <select id={`${uid}-claim-type`} value={claimType} onChange={(event) => setClaimType(event.target.value)}>
+                      {CLAIM_TYPE_OPTIONS.map((option) => (
+                        <option
+                          key={option.value}
+                          value={option.value}
+                          disabled={physicalClaimsBlocked && option.physical}
+                        >
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                    {physicalClaimsBlocked && (
+                      <p className="field__hint">
+                        Претензии о повреждении, недостаче, невозврате и качестве обработки вещей становятся доступны после передачи заказа курьеру.
+                      </p>
+                    )}
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`${uid}-claim-description`}>Описание проблемы</label>
+                    <textarea
+                      id={`${uid}-claim-description`}
+                      value={claimDescription}
+                      onChange={(event) => setClaimDescription(event.target.value)}
                     />
-                    <span>
-                      <span className="mono">{garment.itemCode}</span> · {garment.description}
-                    </span>
-                  </label>
-                ))}
-              </fieldset>
+                  </div>
+                </div>
+
+                {detail.garments.length > 0 && (
+                  <fieldset className="fieldset">
+                    <legend className="muted">Вещи по претензии (необязательно)</legend>
+                    {detail.garments.map((garment) => (
+                      <label className="check-row" key={garment.id}>
+                        <input
+                          type="checkbox"
+                          checked={claimGarments.includes(garment.id)}
+                          onChange={(event) =>
+                            setClaimGarments((prev) =>
+                              event.target.checked
+                                ? [...prev, garment.id]
+                                : prev.filter((id) => id !== garment.id),
+                            )
+                          }
+                        />
+                        <span>
+                          <span className="mono">{garment.itemCode}</span> · {garment.description}
+                        </span>
+                      </label>
+                    ))}
+                  </fieldset>
+                )}
+
+                <div className="u-mt-12px">
+                  <EvidenceUploader
+                    key={`${detail.id}-${claimResetKey}`}
+                    ownerType="order"
+                    ownerId={detail.id}
+                    purpose="claim_evidence"
+                    title="Новые фотографии к претензии (необязательно)"
+                    refreshKey={claimEvidenceRefreshKey}
+                    notify={notify}
+                    onUploadStateChange={(state) => {
+                      if (!state.ownerId) return;
+                      setClaimEvidenceByOwner((prev) => ({
+                        ...prev,
+                        [state.ownerId]: {
+                          ids: state.uploadedIds,
+                          uploadingCount: state.uploadingCount,
+                          hasError: state.hasError,
+                        },
+                      }));
+                    }}
+                  />
+                </div>
+
+                {currentClaimEvidence.uploadingCount > 0 && (
+                  <p className="muted u-mt-8px" role="status">
+                    Дождитесь завершения загрузки файлов…
+                  </p>
+                )}
+
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={isBusy || currentClaimEvidence.uploadingCount > 0}
+                    onClick={() => void handleClaim()}
+                  >
+                    <AlertCircle size={16} aria-hidden="true" />
+                    <span>Открыть претензию</span>
+                  </button>
+                </div>
+              </>
             )}
-
-            <div className="u-mt-12px">
-              <EvidenceUploader
-                ownerType="order"
-                ownerId={detail.id}
-                purpose="claim_evidence"
-                title="Фотографии к претензии (необязательно)"
-                refreshKey={claimEvidenceRefreshKey}
-                notify={notify}
-                onUploadStateChange={(state) => {
-                  if (!state.ownerId) return;
-                  setClaimEvidenceByOwner((prev) => ({
-                    ...prev,
-                    [state.ownerId]: {
-                      ids: state.uploadedIds,
-                      uploadingCount: state.uploadingCount,
-                      hasError: state.hasError,
-                    },
-                  }));
-                }}
-              />
-            </div>
-
-            {currentClaimEvidence.uploadingCount > 0 && (
-              <p className="muted u-mt-8px" role="status">
-                Дождитесь завершения загрузки файлов…
-              </p>
-            )}
-
-            <div className="button-row">
-              <button
-                type="button"
-                className="ghost"
-                disabled={isBusy || currentClaimEvidence.uploadingCount > 0}
-                onClick={() => void handleClaim()}
-              >
-                <AlertCircle size={16} aria-hidden="true" />
-                <span>Открыть претензию</span>
-              </button>
-            </div>
           </section>
 
           {canReview && (
@@ -2905,15 +3112,33 @@ function MyOrdersTab({ demo, notify, onRepeat }: { demo: DemoConfig | null; noti
 function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: NotifyFn }) {
   const uid = useId();
   const [addresses, setAddresses] = useState<AddressDto[] | null>(null);
+  const [apiBuildings, setApiBuildings] = useState<Array<{
+    id: string;
+    address: string;
+    entrances?: Array<{ id: string; label: string }>;
+  }>>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [buildingId, setBuildingId] = useState(demo?.buildings?.[0]?.id ?? "");
+  const [entranceId, setEntranceId] = useState("");
   const [apartment, setApartment] = useState("");
   const [notes, setNotes] = useState("");
   const [busy, setBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
-  const buildings = useMemo(() => demo?.buildings ?? [], [demo?.buildings]);
+  const buildings = useMemo(() => {
+    if (apiBuildings.length > 0) return apiBuildings;
+    return demo?.buildings ?? [];
+  }, [apiBuildings, demo?.buildings]);
+  const selectedBuilding = useMemo(
+    () => buildings.find((item) => item.id === buildingId) ?? null,
+    [buildings, buildingId],
+  );
+  const buildingEntrances = useMemo(
+    () => selectedBuilding?.entrances ?? [],
+    [selectedBuilding],
+  );
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -2928,6 +3153,12 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
       setBuildingId(buildings[0].id);
     }
   }, [buildingId, buildings]);
+
+  useEffect(() => {
+    if (entranceId && !buildingEntrances.some((entrance) => entrance.id === entranceId)) {
+      setEntranceId("");
+    }
+  }, [buildingEntrances, entranceId]);
 
   const loadAddresses = useCallback(async () => {
     if (!mountedRef.current) return;
@@ -2948,6 +3179,19 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
 
   useEffect(() => {
     void loadAddresses();
+    let cancelled = false;
+    api<Array<{ id: string; address: string; entrances?: Array<{ id: string; label: string }> }>>("/buildings")
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) {
+          setApiBuildings(list);
+        }
+      })
+      .catch(() => {
+        // Fall back to demo buildings when /buildings is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAddresses]);
 
   const handleAdd = async () => {
@@ -2962,11 +3206,13 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
         method: "POST",
         body: {
           buildingId,
+          ...(entranceId ? { entranceId } : {}),
           ...(apartment.trim() ? { apartment: apartment.trim() } : {}),
           ...(notes.trim() ? { notes: notes.trim() } : {}),
         },
       });
       if (!mountedRef.current) return;
+      setEntranceId("");
       setApartment("");
       setNotes("");
       await loadAddresses();
@@ -2984,6 +3230,7 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
     try {
       await api<{ addressId: string; removed: true }>(`/addresses/${addressId}`, { method: "DELETE" });
       if (!mountedRef.current) return;
+      setConfirmDeleteId(null);
       await loadAddresses();
       if (mountedRef.current) notify({ kind: "ok", text: "Адрес удалён" });
     } catch (err) {
@@ -3049,29 +3296,61 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
         )}
         {addresses && addresses.length > 0 && (
           <div className="data-list">
-            {addresses.map((address) => (
-              <div className="data-row" key={address.id}>
-                <span>
-                  {address.buildingAddress} · {address.city}
-                  {address.apartment ? ` · кв. ${address.apartment}` : ""}
-                  {address.notes ? <><br /><span className="muted">{address.notes}</span></> : null}
-                </span>
-                <span className="row row--tight">
-                  <span className="mono">{dt(address.createdAt)}</span>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    iconOnly
-                    disabled={busy}
-                    aria-label="Удалить адрес"
-                    title="Удалить адрес"
-                    onClick={() => void handleDelete(address.id)}
-                  >
-                    <Trash2 size={15} aria-hidden="true" />
-                  </Button>
-                </span>
-              </div>
-            ))}
+            {addresses.map((address) => {
+              const resolvedEntranceLabel =
+                address.entranceLabel ??
+                (address.entranceId
+                  ? buildings
+                      .find((item) => item.id === address.buildingId)
+                      ?.entrances?.find((item) => item.id === address.entranceId)?.label ?? null
+                  : null);
+              return (
+                <div className="data-row" key={address.id}>
+                  <span>
+                    {address.buildingAddress} · {address.city}
+                    {resolvedEntranceLabel ? ` · подъезд ${resolvedEntranceLabel}` : ""}
+                    {address.apartment ? ` · кв. ${address.apartment}` : ""}
+                    {address.notes ? <><br /><span className="muted">{address.notes}</span></> : null}
+                  </span>
+                  <span className="row row--tight">
+                    <span className="mono">{dt(address.createdAt)}</span>
+                    {confirmDeleteId === address.id ? (
+                      <span className="row row--tight" role="group" aria-label="Подтверждение удаления адреса">
+                        <span className="muted">Удалить адрес?</span>
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void handleDelete(address.id)}
+                        >
+                          Подтвердить
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          Отмена
+                        </Button>
+                      </span>
+                    ) : (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
+                        disabled={busy}
+                        aria-label="Удалить адрес"
+                        title="Удалить адрес"
+                        onClick={() => setConfirmDeleteId(address.id)}
+                      >
+                        <Trash2 size={15} aria-hidden="true" />
+                      </Button>
+                    )}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
@@ -3093,6 +3372,24 @@ function AddressesTab({ demo, notify }: { demo: DemoConfig | null; notify: Notif
               ))}
             </select>
           </div>
+          {buildingEntrances.length > 0 && (
+            <div className="field">
+              <label htmlFor={`${uid}-address-entrance`}>Подъезд</label>
+              <select
+                id={`${uid}-address-entrance`}
+                className="select"
+                value={entranceId}
+                onChange={(event) => setEntranceId(event.target.value)}
+              >
+                <option value="">Не выбран</option>
+                {buildingEntrances.map((entrance) => (
+                  <option key={entrance.id} value={entrance.id}>
+                    {entrance.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div className="field">
             <label htmlFor={`${uid}-address-apartment`}>Квартира</label>
             <input
@@ -3272,10 +3569,18 @@ function NotificationsTab({
             <div className="data-list">
               {notifications.map((item) => {
                 const payload = item.payloadJson ?? {};
-                const title =
+                const rawTitle =
                   typeof payload.title === "string" && payload.title.trim()
-                    ? payload.title
-                    : (NOTIFICATION_LABELS[item.template] ?? item.template);
+                    ? payload.title.trim()
+                    : null;
+                const title = rawTitle ?? stateLabel(NOTIFICATION_LABELS, item.template, "Системное уведомление");
+                const orderPublicNumber =
+                  typeof payload.orderPublicNumber === "string" && payload.orderPublicNumber.trim()
+                    ? payload.orderPublicNumber.trim()
+                    : typeof payload.publicNumber === "string" && payload.publicNumber.trim()
+                      ? payload.publicNumber.trim()
+                      : null;
+                const channelLabel = stateLabel(NOTIFICATION_CHANNEL_LABELS, item.channel);
                 const body =
                   typeof payload.body === "string" && payload.body.trim()
                     ? payload.body
@@ -3287,10 +3592,13 @@ function NotificationsTab({
                     <span className="data-row__main">
                       <span className="row row--tight">
                         <strong>{title}</strong>
+                        {orderPublicNumber ? (
+                          <Badge tone="neutral">{orderPublicNumber}</Badge>
+                        ) : null}
                         <Badge tone={item.read ? "neutral" : "accent"}>
                           {item.read ? "Прочитано" : "Новое"}
                         </Badge>
-                        <span className="muted">{item.channel}</span>
+                        <span className="muted">{channelLabel}</span>
                       </span>
                       {body && <span>{body}</span>}
                     </span>

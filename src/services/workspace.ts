@@ -4,15 +4,17 @@ import { resolve, sep } from "node:path";
 import { and, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.js";
 import {
-  buildings, claims, compensations, courierShifts, custodyEvents, customerAddresses,
+  buildings, claims, compensations, courierShifts, custodyEvents, customerAddresses, customerInvoices,
   evidenceAssets, evidenceAccessEvents, evidenceLegalHolds, auditEvents,
-  garmentEvidence, garments, notifications, orders, outboxEvents, reviews, sessions, supportMessages, supportThreads, users,
+  garmentEvidence, garments, notifications, orderLines, orders, outboxEvents, quotes, reviews, sessions,
+  supportMessages, supportThreads, users,
 } from "../db/schema.js";
 import { assertRole, authorize, hasRole, type Principal, ROLE_GROUPS } from "../core/context.js";
 import { pgCursorTimestampSql } from "../core/cursor.js";
 import { AppError, errors } from "../core/errors.js";
 import { appendEvent } from "../core/events.js";
 import { hashRequest, withIdempotencyFlat } from "../core/idempotency.js";
+import { releaseClaimHoldsIfNoPendingCompensationsTx } from "./claims.js";
 import { hasActiveCourierOrderEntitlement } from "./courier-entitlement.js";
 import { maskPhone } from "./churn.js";
 
@@ -1168,7 +1170,7 @@ export async function proposeCompensation(
   }, async tx => {
     const [claim] = await tx.select({ id: claims.id, state: claims.state }).from(claims).where(and(
       eq(claims.id, input.claimId), eq(claims.organizationId, principal.organizationId),
-    )).limit(1);
+    )).for("update").limit(1);
     if (!claim) throw errors.notFound("claim");
     if (!["resolved", "decision_pending", "escalated"].includes(claim.state)) {
       throw new AppError("VALIDATION_ERROR", "CLAIM_NOT_DECIDABLE", { state: claim.state });
@@ -1197,6 +1199,21 @@ export async function decideCompensation(
     organizationId: principal.organizationId, scope: "compensation:decide", key: input.key, actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
+    const [compRef] = await tx.select({ id: compensations.id, claimId: compensations.claimId })
+      .from(compensations)
+      .where(and(
+        eq(compensations.id, input.compensationId),
+        eq(compensations.organizationId, principal.organizationId),
+      ))
+      .limit(1);
+    if (!compRef) throw errors.notFound("compensation");
+
+    // Canonical lock order: claims FOR UPDATE -> compensations FOR UPDATE -> evidence_assets FOR UPDATE.
+    await tx.select({ id: claims.id }).from(claims).where(and(
+      eq(claims.id, compRef.claimId),
+      eq(claims.organizationId, principal.organizationId),
+    )).for("update").limit(1);
+
     const [compensation] = await tx.select().from(compensations).where(and(
       eq(compensations.id, input.compensationId),
       eq(compensations.organizationId, principal.organizationId),
@@ -1220,6 +1237,9 @@ export async function decideCompensation(
       )).limit(1);
       return { compensationId: compensation.id, state: current?.state ?? compensation.state, alreadyDecided: true as const };
     }
+    if (!input.approve) {
+      await releaseClaimHoldsIfNoPendingCompensationsTx(tx, principal.organizationId, compensation.claimId);
+    }
     await appendEvent(tx, {
       principal, aggregateType: "claim", aggregateId: compensation.claimId,
       eventType: `claim.compensation_${state}`, payload: { compensationId: compensation.id, amountKopeks: compensation.amountKopeks },
@@ -1238,13 +1258,77 @@ export async function searchOrders(db: Db, principal: Principal, query: string) 
     publicNumber: orders.publicNumber,
     lifecycleState: orders.lifecycleState,
     createdAt: orders.createdAt,
-  }).from(orders).where(and(
-    eq(orders.organizationId, principal.organizationId),
-    or(
-      eq(orders.publicNumber, trimmed.toUpperCase()),
-      sql`customer_id IN (SELECT id FROM users WHERE phone = ${trimmed})`,
-    ),
-  )).orderBy(desc(orders.createdAt)).limit(20);
+    customerName: users.displayName,
+    customerPhone: users.phone,
+    quoteTotalKopeks: quotes.totalKopeks,
+  }).from(orders)
+    .leftJoin(users, eq(users.id, orders.customerId))
+    .leftJoin(quotes, and(eq(quotes.id, orders.quoteId), eq(quotes.organizationId, orders.organizationId)))
+    .where(and(
+      eq(orders.organizationId, principal.organizationId),
+      or(
+        eq(orders.publicNumber, trimmed.toUpperCase()),
+        eq(users.phone, trimmed),
+      ),
+    )).orderBy(desc(orders.createdAt)).limit(20);
+
+  const orderIds = rows.map(row => row.id);
+  const invoiceByOrder = new Map<string, number>();
+  const garmentCountByOrder = new Map<string, number>();
+  const lineCountByOrder = new Map<string, number>();
+
+  if (orderIds.length > 0) {
+    const [invoiceRows, garmentCounts, lineCounts] = await Promise.all([
+      db.select({
+        orderId: customerInvoices.orderId,
+        totalKopeks: customerInvoices.totalKopeks,
+      }).from(customerInvoices).where(and(
+        eq(customerInvoices.organizationId, principal.organizationId),
+        inArray(customerInvoices.orderId, orderIds),
+        ne(customerInvoices.state, "cancelled"),
+      )).orderBy(desc(customerInvoices.createdAt)),
+      db.select({
+        orderId: garments.orderId,
+        count: sql<number>`count(*)::int`,
+      }).from(garments).where(and(
+        eq(garments.organizationId, principal.organizationId),
+        inArray(garments.orderId, orderIds),
+      )).groupBy(garments.orderId),
+      db.select({
+        orderId: orderLines.orderId,
+        count: sql<number>`count(*)::int`,
+      }).from(orderLines).where(
+        inArray(orderLines.orderId, orderIds),
+      ).groupBy(orderLines.orderId),
+    ]);
+    for (const inv of invoiceRows) {
+      if (!invoiceByOrder.has(inv.orderId)) {
+        invoiceByOrder.set(inv.orderId, inv.totalKopeks);
+      }
+    }
+    for (const row of garmentCounts) {
+      garmentCountByOrder.set(row.orderId, row.count);
+    }
+    for (const row of lineCounts) {
+      lineCountByOrder.set(row.orderId, row.count);
+    }
+  }
+
+  const enriched = rows.map(({ quoteTotalKopeks, ...row }) => {
+    const garmentsCount = garmentCountByOrder.get(row.id) ?? 0;
+    const linesCount = lineCountByOrder.get(row.id) ?? 0;
+    return {
+      id: row.id,
+      publicNumber: row.publicNumber,
+      lifecycleState: row.lifecycleState,
+      createdAt: row.createdAt,
+      customerName: row.customerName ?? null,
+      customerPhone: row.customerPhone ?? null,
+      totalKopeks: invoiceByOrder.get(row.id) ?? quoteTotalKopeks ?? null,
+      itemsCount: garmentsCount > 0 ? garmentsCount : linesCount,
+    };
+  });
+
   // Searching by somebody's phone number is a lookup in another person's personal data: the
   // access is written down, and a phone number is never written down in full.
   const looksLikePhone = trimmed.startsWith("+") || /^\d+$/.test(trimmed);
@@ -1256,9 +1340,9 @@ export async function searchOrders(db: Db, principal: Principal, query: string) 
     resourceId: null,
     scopeJson: {
       query: looksLikePhone ? maskPhone(trimmed) : trimmed,
-      resultCount: rows.length,
+      resultCount: enriched.length,
     },
     requestId: principal.requestId,
   });
-  return rows;
+  return enriched;
 }

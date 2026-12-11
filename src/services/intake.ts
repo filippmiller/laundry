@@ -1,18 +1,18 @@
-import { and, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.js";
 import {
-  claims, containerAssignments, containers, courierDevices, custodyEvents, evidenceAssets,
+  claims, containerAssignments, containers, courierDevices, courierShifts, custodyEvents, evidenceAssets,
   garmentEvidence, garments, intakeManifestLines, intakeManifests, notifications, orders, quotes,
-  scanEvents, seals, shiftReconciliationAdjustments,
+  routes, routeStops, scanEvents, seals, shiftReconciliationAdjustments,
 } from "../db/schema.js";
-import { assertRole, type Principal, ROLE_GROUPS } from "../core/context.js";
+import { assertRole, hasRole, type Principal, ROLE_GROUPS } from "../core/context.js";
 import { AppError, errors } from "../core/errors.js";
 import { appendEvent } from "../core/events.js";
 import { hashRequest, withIdempotency } from "../core/idempotency.js";
 import { canonicalScanHash } from "../core/scan-hash.js";
 import { nextState } from "../domain/order-state.js";
 import { findSubtype } from "../../shared/garment-taxonomy.js";
-import { assertCourierOrderIntakeEntitlement, resolveVerifiedScanShift } from "./courier-entitlement.js";
+import { ACTIVE_STOP_STATES, assertCourierOrderIntakeEntitlement, resolveVerifiedScanShift } from "./courier-entitlement.js";
 
 export type BagInput = { containerCode: string; sealSerial: string; weightGrams: number };
 export type GarmentInput = {
@@ -337,6 +337,139 @@ export type ScanEventInput = {
   context: Record<string, unknown>;
   payloadHash: string;
 };
+
+export async function listUsableSeals(db: Db, principal: Principal) {
+  assertRole(principal, "courier", "dispatcher", ...ROLE_GROUPS.partner, "platform_admin", "hub_worker");
+  const isOrgStaff = hasRole(principal, ...ROLE_GROUPS.dispatcher, "hub_worker");
+  const isPartner = hasRole(principal, ...ROLE_GROUPS.partner);
+  const isCourier = hasRole(principal, "courier");
+
+  if (isPartner && !isOrgStaff && !isCourier && !principal.partnerId) {
+    throw errors.forbidden("partner scope required");
+  }
+
+  const availableSeals = await db.select({
+    id: seals.id,
+    serialNumber: seals.serialNumber,
+    state: seals.state,
+  }).from(seals).where(and(
+    eq(seals.organizationId, principal.organizationId),
+    eq(seals.state, "available"),
+  )).orderBy(asc(seals.serialNumber)).limit(50);
+
+  const scopedAssigned: Array<{ id: string; serialNumber: string; state: string }> = [];
+  if (isOrgStaff) {
+    const orgActiveSeals = await db.selectDistinct({
+      id: seals.id,
+      serialNumber: seals.serialNumber,
+      state: seals.state,
+    }).from(seals)
+      .innerJoin(containerAssignments, and(
+        eq(containerAssignments.sealId, seals.id),
+        eq(containerAssignments.organizationId, principal.organizationId),
+        isNull(containerAssignments.unassignedAt),
+      ))
+      .where(and(
+        eq(seals.organizationId, principal.organizationId),
+        ne(seals.state, "available"),
+      ))
+      .orderBy(asc(seals.serialNumber))
+      .limit(50);
+    scopedAssigned.push(...orgActiveSeals);
+  } else {
+    if (isPartner) {
+      if (!principal.partnerId) throw errors.forbidden("partner scope required");
+      const partnerActiveSeals = await db.selectDistinct({
+        id: seals.id,
+        serialNumber: seals.serialNumber,
+        state: seals.state,
+      }).from(seals)
+        .innerJoin(containerAssignments, and(
+          eq(containerAssignments.sealId, seals.id),
+          eq(containerAssignments.organizationId, principal.organizationId),
+          isNull(containerAssignments.unassignedAt),
+        ))
+        .innerJoin(orders, and(
+          eq(orders.id, containerAssignments.orderId),
+          eq(orders.organizationId, principal.organizationId),
+          eq(orders.assignedPartnerId, principal.partnerId),
+        ))
+        .where(and(
+          eq(seals.organizationId, principal.organizationId),
+          ne(seals.state, "available"),
+        ))
+        .orderBy(asc(seals.serialNumber))
+        .limit(50);
+      scopedAssigned.push(...partnerActiveSeals);
+    }
+    if (isCourier) {
+      const courierActiveSeals = await db.selectDistinct({
+        id: seals.id,
+        serialNumber: seals.serialNumber,
+        state: seals.state,
+      }).from(seals)
+        .innerJoin(containerAssignments, and(
+          eq(containerAssignments.sealId, seals.id),
+          eq(containerAssignments.organizationId, principal.organizationId),
+          isNull(containerAssignments.unassignedAt),
+        ))
+        .innerJoin(routeStops, and(
+          eq(routeStops.orderId, containerAssignments.orderId),
+          eq(routeStops.organizationId, principal.organizationId),
+          eq(routeStops.assignedCourierId, principal.userId),
+          inArray(routeStops.state, [...ACTIVE_STOP_STATES]),
+        ))
+        .innerJoin(routes, and(
+          eq(routes.id, routeStops.routeId),
+          eq(routes.organizationId, principal.organizationId),
+        ))
+        .innerJoin(courierShifts, and(
+          eq(courierShifts.id, routes.shiftId),
+          eq(courierShifts.organizationId, principal.organizationId),
+          eq(courierShifts.courierId, principal.userId),
+          eq(courierShifts.state, "active"),
+        ))
+        .where(and(
+          eq(seals.organizationId, principal.organizationId),
+          ne(seals.state, "available"),
+        ))
+        .orderBy(asc(seals.serialNumber))
+        .limit(50);
+      scopedAssigned.push(...courierActiveSeals);
+    }
+  }
+
+  const byId = new Map<string, { id: string; serialNumber: string; state: string }>();
+  for (const seal of [...availableSeals, ...scopedAssigned]) {
+    if (!byId.has(seal.id)) {
+      byId.set(seal.id, seal);
+    }
+  }
+  const merged = [...byId.values()].sort((a, b) => a.serialNumber.localeCompare(b.serialNumber));
+  return { seals: merged };
+}
+
+export async function listCourierDevices(db: Db, principal: Principal) {
+  assertRole(principal, "courier", ...ROLE_GROUPS.dispatcher);
+  const rows = await db.select({
+    id: courierDevices.id,
+    label: courierDevices.label,
+    state: courierDevices.state,
+    registeredAt: courierDevices.registeredAt,
+  }).from(courierDevices).where(and(
+    eq(courierDevices.organizationId, principal.organizationId),
+    eq(courierDevices.courierId, principal.userId),
+  )).orderBy(desc(courierDevices.registeredAt));
+  return {
+    devices: rows.map(row => ({
+      id: row.id,
+      deviceId: row.id,
+      label: row.label ?? null,
+      state: row.state,
+      createdAt: row.registeredAt.toISOString(),
+    })),
+  };
+}
 
 export async function registerCourierDevice(
   db: Db,

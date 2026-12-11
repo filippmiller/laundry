@@ -210,12 +210,12 @@ const DISCREPANCY_COLUMNS: DataTableColumn<Discrepancy>[] = [
 ];
 
 const CAPACITY_DRIFT_COLUMNS: DataTableColumn<CapacityMismatch>[] = [
-  { key: "windowId", header: "Окно (windowId)", render: row => <span className="mono">{row.windowId}</span> },
-  { key: "stored", header: "В окне (reservedOrders)", numeric: true, render: row => <span className="mono">{row.stored}</span> },
-  { key: "actual", header: "Активные удержания (actual)", numeric: true, render: row => <span className="mono">{row.actual}</span> },
+  { key: "windowId", header: "Окно", render: row => <span className="mono">{row.windowId}</span> },
+  { key: "stored", header: "Забронировано в окне", numeric: true, render: row => <span className="mono">{row.stored}</span> },
+  { key: "actual", header: "Активные удержания", numeric: true, render: row => <span className="mono">{row.actual}</span> },
   {
     key: "delta",
-    header: "Расхождение (delta)",
+    header: "Расхождение",
     numeric: true,
     render: row => {
       const delta = row.stored - row.actual;
@@ -885,7 +885,7 @@ export function DispatcherWorkspace({
       <Card>
         <CardHeader
           title="Сверка ёмкости слотов"
-          subtitle="Сравнение счётчика reservedOrders с активными удержаниями и бронями"
+          subtitle="Сравнение забронированных в окне мест с активными удержаниями и бронями"
           actions={
             <Badge tone={capacityDrift.length > 0 ? "danger" : "ok"}>
               {capacityDrift.length > 0
@@ -904,7 +904,7 @@ export function DispatcherWorkspace({
               <EmptyState
                 icon={<CheckCircle2 size={20} aria-hidden="true" />}
                 title="Расхождений ёмкости слотов нет."
-                text="Значения reservedOrders по всем окнам соответствуют сумме активных удержаний."
+                text="Забронированные значения по всем окнам соответствуют сумме активных удержаний."
               />
             }
           />

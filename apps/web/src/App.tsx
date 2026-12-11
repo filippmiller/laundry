@@ -148,7 +148,12 @@ function App() {
   // The server states whether the isolated preview is enabled and whether it enforces an access
   // key. The landing page used to guess it from the presence of demo data, so the key field never
   // appeared on a deployment that accepted any key.
-  const [previewConfig, setPreviewConfig] = useState({
+  const [previewConfig, setPreviewConfig] = useState<{
+    previewEnabled: boolean;
+    requiresPreviewKey: boolean;
+    previewUnlocked: boolean;
+    otpEnabled?: boolean;
+  }>({
     previewEnabled: false,
     requiresPreviewKey: false,
     previewUnlocked: false,
@@ -198,13 +203,14 @@ function App() {
         });
       });
 
-    api<{ previewEnabled: boolean; requiresPreviewKey: boolean; previewUnlocked?: boolean }>("/preview/config")
+    api<{ previewEnabled: boolean; requiresPreviewKey: boolean; previewUnlocked?: boolean; otpEnabled?: boolean }>("/preview/config")
       .then(config => {
         if (!cancelled) {
           setPreviewConfig({
             previewEnabled: config.previewEnabled,
             requiresPreviewKey: config.requiresPreviewKey,
             previewUnlocked: Boolean(config.previewUnlocked),
+            otpEnabled: typeof config.otpEnabled === "boolean" ? config.otpEnabled : !config.previewEnabled,
           });
         }
       })
@@ -212,7 +218,12 @@ function App() {
         // Without the server's answer the key field stays hidden: showing it on a deployment that
         // does not enforce a key would be the very false promise this change removes.
         if (!cancelled) {
-          setPreviewConfig({ previewEnabled: false, requiresPreviewKey: false, previewUnlocked: false });
+          setPreviewConfig({
+            previewEnabled: false,
+            requiresPreviewKey: false,
+            previewUnlocked: false,
+            otpEnabled: true,
+          });
         }
       });
 
@@ -298,6 +309,21 @@ function App() {
       }
       return;
     }
+    if (
+      (window.location.hash === "#/fraud" || window.location.hash.startsWith("#/fraud?") || window.location.hash.startsWith("#/fraud/")) &&
+      me.roles.includes("claims_investigator") &&
+      options.some(item => item.key === "support")
+    ) {
+      const url = new URL(window.location.href);
+      if (!url.searchParams.get("section")) {
+        url.searchParams.set("section", "fraud");
+      }
+      window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}#/support`);
+      if (activeWorkspaceRef.current !== "support") {
+        activateWorkspace("support");
+      }
+      return;
+    }
     const fallback = options[0].key;
     window.history.replaceState(
       window.history.state,
@@ -309,7 +335,8 @@ function App() {
 
   useEffect(() => {
     if (!me) return;
-    const options = workspacesForRoles(me.roles);
+    const activeRoles = me.roles;
+    const options = workspacesForRoles(activeRoles);
     function onHashChange() {
       const fromHash = workspaceFromHash(window.location.hash);
       if (fromHash && options.some(item => item.key === fromHash)) {
@@ -324,10 +351,29 @@ function App() {
           }
         }
         activateWorkspace(fromHash);
+        return;
+      }
+      if (
+        (window.location.hash === "#/fraud" || window.location.hash.startsWith("#/fraud?") || window.location.hash.startsWith("#/fraud/")) &&
+        activeRoles.includes("claims_investigator") &&
+        options.some(item => item.key === "support")
+      ) {
+        const url = new URL(window.location.href);
+        if (!url.searchParams.get("section")) {
+          url.searchParams.set("section", "fraud");
+        }
+        window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}#/support`);
+        if (activeWorkspaceRef.current !== "support") {
+          activateWorkspace("support");
+        }
       }
     }
     window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
+    window.addEventListener("popstate", onHashChange);
+    return () => {
+      window.removeEventListener("hashchange", onHashChange);
+      window.removeEventListener("popstate", onHashChange);
+    };
   }, [me, activateWorkspace]);
 
   useEffect(() => {
@@ -822,10 +868,12 @@ function App() {
       scrollOffsetsRef.current[activeWorkspace] = window.scrollY;
       persistScrollOffsetsToHistory(activeWorkspace);
     }
-    const nextHash = `#/${key}`;
-    if (window.location.hash !== nextHash) {
-      window.location.hash = nextHash;
+    const url = new URL(window.location.href);
+    for (const staleParam of ["tab", "section", "financePayoutTab", "financeCreditNoteTab"]) {
+      url.searchParams.delete(staleParam);
     }
+    const nextHash = `#/${key}`;
+    window.history.pushState(window.history.state, "", `${url.pathname}${url.search}${nextHash}`);
     activateWorkspace(key);
   }
 
@@ -889,8 +937,22 @@ function App() {
     // Clear in-memory offsets AFTER activateWorkspace(null) so it cannot save the leaving
     // workspace's offset back into the map before the next user signs in.
     scrollOffsetsRef.current = {};
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const storageKey = window.localStorage.key(i);
+        if (storageKey && storageKey.startsWith("laundry.lastQuoteId")) {
+          keysToRemove.push(storageKey);
+        }
+      }
+      for (const storageKey of keysToRemove) {
+        window.localStorage.removeItem(storageKey);
+      }
+    } catch {
+      // Storage unavailable
+    }
     setNotice(null);
-    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    window.history.replaceState(null, "", window.location.pathname);
     if (leavingIdentity) {
       await attemptServerLogout(leavingIdentity);
     }
@@ -953,6 +1015,10 @@ function App() {
               previewEnabled: Boolean(demo) || previewConfig.previewEnabled,
               requiresPreviewKey: previewConfig.requiresPreviewKey,
               previewUnlocked: previewConfig.previewUnlocked,
+              otpEnabled:
+                typeof previewConfig.otpEnabled === "boolean"
+                  ? previewConfig.otpEnabled
+                  : !(Boolean(demo) || previewConfig.previewEnabled),
             }}
             onAuthenticated={handleAuthenticated}
             notify={setNotice}

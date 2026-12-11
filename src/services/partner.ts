@@ -1838,3 +1838,98 @@ export async function partnerWorkspace(db: Db, principal: Principal) {
     }),
   };
 }
+
+const HUB_CUSTODY_ORDER_STATES: OrderState[] = [
+  "picked_up",
+  "at_hub",
+  "partner_received",
+  "ready",
+];
+
+export async function listHubCustody(db: Db, principal: Principal) {
+  assertRole(principal, "hub_worker", "dispatcher", "platform_admin");
+  const orderRows = await db.select({
+    id: orders.id,
+    publicNumber: orders.publicNumber,
+    lifecycleState: orders.lifecycleState,
+  }).from(orders).where(and(
+    eq(orders.organizationId, principal.organizationId),
+    inArray(orders.lifecycleState, HUB_CUSTODY_ORDER_STATES),
+  )).orderBy(desc(orders.createdAt)).limit(100);
+
+  if (!orderRows.length) return { items: [] };
+
+  const orderIds = orderRows.map(order => order.id);
+  const [manifestRows, assignmentRows] = await Promise.all([
+    db.select({
+      orderId: intakeManifests.orderId,
+      state: intakeManifests.state,
+    }).from(intakeManifests).where(and(
+      eq(intakeManifests.organizationId, principal.organizationId),
+      inArray(intakeManifests.orderId, orderIds),
+    )).orderBy(desc(intakeManifests.createdAt)),
+    db.select({
+      orderId: containerAssignments.orderId,
+      bagCode: containers.code,
+      sealSerial: seals.serialNumber,
+    }).from(containerAssignments)
+      .innerJoin(containers, eq(containerAssignments.containerId, containers.id))
+      .leftJoin(seals, eq(containerAssignments.sealId, seals.id))
+      .where(and(
+        eq(containerAssignments.organizationId, principal.organizationId),
+        inArray(containerAssignments.orderId, orderIds),
+        isNull(containerAssignments.unassignedAt),
+      )),
+  ]);
+
+  const manifestStateByOrder = new Map<string, string>();
+  for (const row of manifestRows) {
+    if (!manifestStateByOrder.has(row.orderId)) {
+      manifestStateByOrder.set(row.orderId, row.state);
+    }
+  }
+
+  const assignmentsByOrder = new Map<string, Array<{ bagCode: string; sealSerial: string | null }>>();
+  for (const row of assignmentRows) {
+    const list = assignmentsByOrder.get(row.orderId) ?? [];
+    list.push({ bagCode: row.bagCode, sealSerial: row.sealSerial ?? null });
+    assignmentsByOrder.set(row.orderId, list);
+  }
+
+  const items: Array<{
+    orderId: string;
+    publicNumber: string;
+    lifecycleState: string;
+    manifestState: string | null;
+    bagCode: string | null;
+    sealSerial: string | null;
+  }> = [];
+
+  for (const order of orderRows) {
+    const manifestState = manifestStateByOrder.get(order.id) ?? null;
+    const activeAssignments = assignmentsByOrder.get(order.id) ?? [];
+    if (activeAssignments.length === 0) {
+      items.push({
+        orderId: order.id,
+        publicNumber: order.publicNumber,
+        lifecycleState: order.lifecycleState,
+        manifestState,
+        bagCode: null,
+        sealSerial: null,
+      });
+    } else {
+      for (const assignment of activeAssignments) {
+        items.push({
+          orderId: order.id,
+          publicNumber: order.publicNumber,
+          lifecycleState: order.lifecycleState,
+          manifestState,
+          bagCode: assignment.bagCode,
+          sealSerial: assignment.sealSerial,
+        });
+      }
+    }
+  }
+
+  return { items };
+}

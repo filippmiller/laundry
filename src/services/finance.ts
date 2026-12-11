@@ -15,6 +15,7 @@ import { AppError, errors } from "../core/errors.js";
 import { appendEvent } from "../core/events.js";
 import { hashRequest, withIdempotencyFlat } from "../core/idempotency.js";
 import { expireDueHolds as expireDueHoldsDomain } from "../domain/slot-reservation.js";
+import { releaseClaimHoldsIfNoPendingCompensationsTx } from "./claims.js";
 import { loadOrder } from "./orders.js";
 import { processOutboxBatch } from "./outbox.js";
 import { queryPartnerBalance } from "./partner-payable.js";
@@ -695,54 +696,77 @@ export async function partnerAccruals(db: Db, principal: Principal, input: { lim
   if (!principal.partnerId) throw errors.forbidden("partner scope required");
   const partnerId = principal.partnerId;
   const limit = Math.min(input.limit ?? 50, 100);
-  const accruals = await db.select({
-    id: partnerServiceAccruals.id,
-    orderLineId: partnerServiceAccruals.orderLineId,
-    orderId: orders.id,
-    publicNumber: orders.publicNumber,
-    serviceName: services.name,
-    unit: orderLines.unit,
-    qty: partnerServiceAccruals.quantity,
-    quantity: partnerServiceAccruals.quantity,
-    amountKopeks: partnerServiceAccruals.amountKopeks,
-    status: partnerServiceAccruals.status,
-    createdAt: partnerServiceAccruals.createdAt,
-  }).from(partnerServiceAccruals)
-    .leftJoin(orderLines, eq(partnerServiceAccruals.orderLineId, orderLines.id))
-    .leftJoin(orders, eq(orderLines.orderId, orders.id))
-    .leftJoin(services, eq(orderLines.serviceId, services.id))
-    .where(and(
-      eq(partnerServiceAccruals.organizationId, principal.organizationId),
-      eq(partnerServiceAccruals.partnerId, principal.partnerId),
-    )).orderBy(desc(partnerServiceAccruals.createdAt)).limit(limit);
-  const invoices = await db.select({
-    id: partnerInvoices.id, number: partnerInvoices.number, periodStart: partnerInvoices.periodStart,
-    periodEnd: partnerInvoices.periodEnd, totalKopeks: partnerInvoices.totalKopeks,
-    state: partnerInvoices.state, createdAt: partnerInvoices.createdAt,
-  }).from(partnerInvoices).where(and(
-    eq(partnerInvoices.organizationId, principal.organizationId),
-    eq(partnerInvoices.partnerId, principal.partnerId),
-  )).orderBy(desc(partnerInvoices.createdAt)).limit(limit);
-  const invoiceIds = invoices.map(inv => inv.id);
-  const lineRows = invoiceIds.length
-    ? await db.select({
-      id: partnerInvoiceLines.id,
-      invoiceId: partnerInvoiceLines.invoiceId,
-      accrualId: partnerInvoiceLines.accrualId,
-      amountKopeks: partnerInvoiceLines.amountKopeks,
-      state: partnerInvoiceLines.state,
-      qty: partnerServiceAccruals.quantity,
-      accrualDisputed: partnerServiceAccruals.disputed,
-      unit: orderLines.unit,
-      serviceName: services.name,
+  const [[partnerRow], accruals, invoices] = await Promise.all([
+    db.select({ name: partners.name }).from(partners).where(and(
+      eq(partners.id, partnerId),
+      eq(partners.organizationId, principal.organizationId),
+    )).limit(1),
+    db.select({
+      id: partnerServiceAccruals.id,
+      orderLineId: partnerServiceAccruals.orderLineId,
+      orderId: orders.id,
       publicNumber: orders.publicNumber,
-    }).from(partnerInvoiceLines)
-      .innerJoin(partnerServiceAccruals, eq(partnerInvoiceLines.accrualId, partnerServiceAccruals.id))
+      serviceName: services.name,
+      unit: orderLines.unit,
+      qty: partnerServiceAccruals.quantity,
+      quantity: partnerServiceAccruals.quantity,
+      amountKopeks: partnerServiceAccruals.amountKopeks,
+      status: partnerServiceAccruals.status,
+      createdAt: partnerServiceAccruals.createdAt,
+    }).from(partnerServiceAccruals)
       .leftJoin(orderLines, eq(partnerServiceAccruals.orderLineId, orderLines.id))
       .leftJoin(orders, eq(orderLines.orderId, orders.id))
       .leftJoin(services, eq(orderLines.serviceId, services.id))
-      .where(inArray(partnerInvoiceLines.invoiceId, invoiceIds))
-    : [];
+      .where(and(
+        eq(partnerServiceAccruals.organizationId, principal.organizationId),
+        eq(partnerServiceAccruals.partnerId, principal.partnerId),
+      )).orderBy(desc(partnerServiceAccruals.createdAt)).limit(limit),
+    db.select({
+      id: partnerInvoices.id, number: partnerInvoices.number, periodStart: partnerInvoices.periodStart,
+      periodEnd: partnerInvoices.periodEnd, totalKopeks: partnerInvoices.totalKopeks,
+      state: partnerInvoices.state, createdAt: partnerInvoices.createdAt,
+    }).from(partnerInvoices).where(and(
+      eq(partnerInvoices.organizationId, principal.organizationId),
+      eq(partnerInvoices.partnerId, principal.partnerId),
+    )).orderBy(desc(partnerInvoices.createdAt)).limit(limit),
+  ]);
+  const invoiceIds = invoices.map(inv => inv.id);
+  const [lineRows, creditNoteRows] = invoiceIds.length
+    ? await Promise.all([
+      db.select({
+        id: partnerInvoiceLines.id,
+        invoiceId: partnerInvoiceLines.invoiceId,
+        accrualId: partnerInvoiceLines.accrualId,
+        amountKopeks: partnerInvoiceLines.amountKopeks,
+        state: partnerInvoiceLines.state,
+        qty: partnerServiceAccruals.quantity,
+        accrualDisputed: partnerServiceAccruals.disputed,
+        unit: orderLines.unit,
+        serviceName: services.name,
+        publicNumber: orders.publicNumber,
+      }).from(partnerInvoiceLines)
+        .innerJoin(partnerServiceAccruals, eq(partnerInvoiceLines.accrualId, partnerServiceAccruals.id))
+        .leftJoin(orderLines, eq(partnerServiceAccruals.orderLineId, orderLines.id))
+        .leftJoin(orders, eq(orderLines.orderId, orders.id))
+        .leftJoin(services, eq(orderLines.serviceId, services.id))
+        .where(inArray(partnerInvoiceLines.invoiceId, invoiceIds)),
+      db.select({
+        invoiceId: partnerCreditNotes.invoiceId,
+        amountKopeks: partnerCreditNotes.amountKopeks,
+      }).from(partnerCreditNotes).where(and(
+        eq(partnerCreditNotes.organizationId, principal.organizationId),
+        inArray(partnerCreditNotes.invoiceId, invoiceIds),
+        eq(partnerCreditNotes.state, "approved"),
+      )),
+    ])
+    : [[], []];
+  const creditNotesByInvoice = new Map<string, number>();
+  for (const note of creditNoteRows) {
+    creditNotesByInvoice.set(
+      note.invoiceId,
+      (creditNotesByInvoice.get(note.invoiceId) ?? 0) + Number(note.amountKopeks ?? 0),
+    );
+  }
   const linesByInvoice = new Map<string, Array<{
     id: string;
     accrualId: string;
@@ -790,7 +814,7 @@ export async function partnerAccruals(db: Db, principal: Principal, input: { lim
       accrualId: row.accrualId,
       description: row.serviceName
         ? (row.publicNumber ? `${row.serviceName} · ${row.publicNumber}` : row.serviceName)
-        : `Начисление ${row.accrualId.slice(0, 8)}`,
+        : (row.publicNumber ? `Услуга партнёра · ${row.publicNumber}` : "Услуга партнёра"),
       serviceName: row.serviceName,
       qty: row.qty,
       unit: row.unit,
@@ -807,11 +831,21 @@ export async function partnerAccruals(db: Db, principal: Principal, input: { lim
   const balance = await queryPartnerBalance(db, principal.organizationId, partnerId);
   return {
     partnerId: principal.partnerId,
+    partnerName: partnerRow?.name ?? null,
     accruals,
-    invoices: invoices.map(inv => ({
-      ...inv,
-      lines: linesByInvoice.get(inv.id) ?? [],
-    })),
+    invoices: invoices.map(inv => {
+      const lines = linesByInvoice.get(inv.id) ?? [];
+      const grossTotalKopeks = lines.length
+        ? lines.reduce((sumKopeks, line) => sumKopeks + Number(line.amountKopeks ?? 0), 0)
+        : Number(inv.totalKopeks ?? 0);
+      const creditNoteKopeks = creditNotesByInvoice.get(inv.id) ?? 0;
+      return {
+        ...inv,
+        grossTotalKopeks,
+        totalKopeks: grossTotalKopeks - creditNoteKopeks,
+        lines,
+      };
+    }),
     /** The lifetime accrual total of the partner — the sum over every non-voided accrual. */
     estimatedTotalKopeks: balance.accruedKopeks,
     /** The full balance of the partner, shared with the payout authorization. */
@@ -1895,9 +1929,41 @@ export type RussianDocumentDto = {
 };
 
 function formatUnitRu(unit?: string | null) {
-  if (unit === "gram") return "г";
-  if (unit === "piece") return "шт";
-  return unit || "усл.";
+  switch (unit) {
+    case "service": return "усл.";
+    case "bag": return "мешок";
+    case "item": return "шт.";
+    case "kg": return "кг";
+    case "gram": return "г";
+    case "piece": return "шт.";
+    default: return unit || "усл.";
+  }
+}
+
+const SERVICE_TIER_CODE_RE = /^(protected|economy):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+function formatCustomerInvoiceLineName(
+  description: string,
+  serviceNameById: Map<string, string>,
+  matched?: { serviceId?: string; tier?: string },
+): string {
+  const match = SERVICE_TIER_CODE_RE.exec(description.trim());
+  const rawTier = match?.[1]?.toLowerCase() ?? matched?.tier;
+  const serviceId = match?.[2] ?? matched?.serviceId;
+  if (match || (rawTier === "protected" || rawTier === "economy")) {
+    const tierLabel = rawTier === "protected" ? "Защищённый" : "Эконом";
+    const serviceTitle = (serviceId ? serviceNameById.get(serviceId) : undefined) ?? "Стирка и уход";
+    return `${serviceTitle} (тариф «${tierLabel}»)`;
+  }
+  return description;
+}
+
+function formatIntakeLineName(description: string): string {
+  if (description.startsWith("bag:")) {
+    const code = description.slice(4).trim();
+    return code ? `Мешок № ${code}` : "Мешок";
+  }
+  return description;
 }
 
 function formatCustomerCounterparty(user?: { displayName: string | null; phone: string | null } | null) {
@@ -1923,8 +1989,21 @@ async function buildCustomerInvoiceDoc(
     db.select().from(customerInvoiceLines).where(eq(customerInvoiceLines.invoiceId, invoice.id)),
   ]);
   const snapshotLines = (quote?.snapshotJson as {
-    lines?: Array<{ description: string; unit?: string; amountKopeks: number }>;
+    lines?: Array<{ serviceId?: string; tier?: string; description: string; unit?: string; amountKopeks: number }>;
   } | undefined)?.lines ?? [];
+  const referencedServiceIds = [...new Set([
+    ...snapshotLines.map(s => s.serviceId).filter((id): id is string => Boolean(id)),
+    ...lines
+      .map(l => SERVICE_TIER_CODE_RE.exec(l.description.trim())?.[2])
+      .filter((id): id is string => Boolean(id)),
+  ])];
+  const serviceRows = referencedServiceIds.length > 0
+    ? await db.select({ id: services.id, name: services.name }).from(services).where(and(
+      eq(services.organizationId, organizationId),
+      inArray(services.id, referencedServiceIds),
+    ))
+    : [];
+  const serviceNameById = new Map(serviceRows.map(row => [row.id, row.name]));
   const docNumber = asUpd ? `УПД-${invoice.number}` : invoice.number;
   return {
     kind: asUpd ? "upd_draft" : "customer_invoice",
@@ -1938,7 +2017,7 @@ async function buildCustomerInvoiceDoc(
         ? snapshotLines[index]
         : snapshotLines.find(s => s.description === line.description && s.amountKopeks === line.amountKopeks);
       return {
-        name: line.description,
+        name: formatCustomerInvoiceLineName(line.description, serviceNameById, matched),
         qty: line.quantity,
         unit: line.kind === "adjustment" ? "усл." : formatUnitRu(matched?.unit),
         amountKopeks: line.amountKopeks,
@@ -1956,7 +2035,7 @@ async function buildPartnerActDoc(
   pInvoice: typeof partnerInvoices.$inferSelect,
   asUpd: boolean,
 ): Promise<RussianDocumentDto> {
-  const [[partner], pLines] = await Promise.all([
+  const [[partner], pLines, creditNoteRows] = await Promise.all([
     db.select().from(partners).where(and(eq(partners.id, pInvoice.partnerId), eq(partners.organizationId, organizationId))).limit(1),
     db.select({
       lineId: partnerInvoiceLines.id,
@@ -1965,12 +2044,40 @@ async function buildPartnerActDoc(
       quantity: partnerServiceAccruals.quantity,
       unit: orderLines.unit,
       serviceName: services.name,
+      publicNumber: orders.publicNumber,
     }).from(partnerInvoiceLines)
       .innerJoin(partnerServiceAccruals, eq(partnerInvoiceLines.accrualId, partnerServiceAccruals.id))
       .leftJoin(orderLines, eq(partnerServiceAccruals.orderLineId, orderLines.id))
+      .leftJoin(orders, eq(orderLines.orderId, orders.id))
       .leftJoin(services, eq(orderLines.serviceId, services.id))
       .where(eq(partnerInvoiceLines.invoiceId, pInvoice.id)),
+    db.select({
+      amountKopeks: partnerCreditNotes.amountKopeks,
+    }).from(partnerCreditNotes).where(and(
+      eq(partnerCreditNotes.organizationId, organizationId),
+      eq(partnerCreditNotes.invoiceId, pInvoice.id),
+      eq(partnerCreditNotes.state, "approved"),
+    )),
   ]);
+  const grossKopeks = pLines.reduce((sumKopeks, line) => sumKopeks + Number(line.amountKopeks ?? 0), 0);
+  const creditNoteKopeks = creditNoteRows.reduce((sumKopeks, note) => sumKopeks + Number(note.amountKopeks ?? 0), 0);
+  const netTotalKopeks = grossKopeks - creditNoteKopeks;
+  const lines: RussianDocumentLine[] = pLines.map(line => ({
+    name: line.serviceName
+      ? (line.publicNumber ? `${line.serviceName} (заказ ${line.publicNumber})` : line.serviceName)
+      : (line.publicNumber ? `Услуга партнёра (заказ ${line.publicNumber})` : "Услуга партнёра"),
+    qty: line.quantity,
+    unit: formatUnitRu(line.unit),
+    amountKopeks: line.amountKopeks,
+  }));
+  if (creditNoteKopeks > 0) {
+    lines.push({
+      name: "Корректировка по кредит-нотам",
+      qty: 1,
+      unit: formatUnitRu("service"),
+      amountKopeks: -creditNoteKopeks,
+    });
+  }
   const docNumber = asUpd ? `УПД-${pInvoice.number}` : pInvoice.number;
   return {
     kind: asUpd ? "upd_draft" : "partner_act",
@@ -1979,13 +2086,8 @@ async function buildPartnerActDoc(
     issuedAt: pInvoice.createdAt.toISOString(),
     legalSeller,
     counterparty: partner?.name ?? "Партнёр",
-    lines: pLines.map(line => ({
-      name: line.serviceName ? `${line.serviceName} (начисление ${line.accrualId.slice(0, 8)})` : `Услуга партнёра (${line.accrualId.slice(0, 8)})`,
-      qty: line.quantity,
-      unit: formatUnitRu(line.unit),
-      amountKopeks: line.amountKopeks,
-    })),
-    totalKopeks: pInvoice.totalKopeks,
+    lines,
+    totalKopeks: netTotalKopeks,
     disclaimer: DEMO_DISCLAIMER,
   };
 }
@@ -2007,7 +2109,12 @@ export async function renderRussianDocument(
 
   if (!isOrgViewer) {
     if (input.kind === "upd_draft") {
-      throw errors.forbidden("upd_draft requires finance, support or admin role");
+      if (!hasRole(principal, ...ROLE_GROUPS.partner)) {
+        throw errors.forbidden("upd_draft requires partner, finance, support or admin role");
+      }
+      if (!principal.partnerId) {
+        throw errors.forbidden("partner scope required");
+      }
     }
     if ((input.kind === "customer_invoice" || input.kind === "intake_receipt") && !hasRole(principal, "customer")) {
       throw errors.forbidden("customer document access denied");
@@ -2083,16 +2190,16 @@ export async function renderRussianDocument(
     let lines: RussianDocumentLine[];
     if (manifestLines.length > 0) {
       lines = manifestLines.map(line => ({
-        name: line.description,
+        name: formatIntakeLineName(line.description),
         qty: line.weightGrams > 0 ? line.weightGrams : line.quantity,
-        unit: line.weightGrams > 0 ? "г" : "шт",
+        unit: line.weightGrams > 0 ? formatUnitRu("gram") : formatUnitRu("piece"),
         amountKopeks: 0,
       }));
     } else if (garmentRows.length > 0) {
       lines = garmentRows.map(g => ({
         name: [g.category, g.description].filter(Boolean).join(" — ") || g.itemCode,
         qty: 1,
-        unit: "шт",
+        unit: formatUnitRu("piece"),
         amountKopeks: g.declaredValueKopeks ?? 0,
       }));
     } else {
@@ -2131,6 +2238,16 @@ export async function renderRussianDocument(
   }
 
   // input.kind === "upd_draft"
+  if (!isOrgViewer) {
+    if (!principal.partnerId) throw errors.forbidden("partner scope required");
+    const [pInvoice] = await db.select().from(partnerInvoices).where(and(
+      eq(partnerInvoices.id, input.id),
+      eq(partnerInvoices.organizationId, principal.organizationId),
+      eq(partnerInvoices.partnerId, principal.partnerId),
+    )).limit(1);
+    if (!pInvoice) throw errors.notFound("upd_draft");
+    return buildPartnerActDoc(db, principal.organizationId, legalSeller, pInvoice, true);
+  }
   const [pInvoice] = await db.select().from(partnerInvoices).where(and(
     eq(partnerInvoices.id, input.id), eq(partnerInvoices.organizationId, principal.organizationId),
   )).limit(1);
@@ -2397,6 +2514,85 @@ export async function approvePartnerPayout(
   });
 }
 
+/** Cancels a scheduled/pending partner payout under canonical lock order (`partners` -> `partner_payouts`). */
+export async function cancelPartnerPayout(
+  db: Db,
+  principal: Principal,
+  input: { payoutId: string; reason: string; idempotencyKey: string },
+): Promise<{ payoutId: string; state: string; releasedKopeks: number; replayed: boolean }> {
+  assertRole(principal, "platform_finance", "platform_admin");
+  const trimmedReason = input.reason.trim();
+  if (trimmedReason.length < 3) {
+    throw new AppError("VALIDATION_ERROR", "CANCEL_REASON_REQUIRED");
+  }
+  return withIdempotencyFlat(db, {
+    organizationId: principal.organizationId,
+    scope: "finance:partner_payout_cancel",
+    key: input.idempotencyKey,
+    actorId: principal.userId,
+    requestHash: hashRequest({
+      actorId: principal.userId,
+      payoutId: input.payoutId,
+      reason: input.reason,
+    }),
+  }, async tx => {
+    const [payoutRef] = await tx.select({ partnerId: partnerPayouts.partnerId }).from(partnerPayouts).where(and(
+      eq(partnerPayouts.id, input.payoutId),
+      eq(partnerPayouts.organizationId, principal.organizationId),
+    )).limit(1);
+    if (!payoutRef) throw errors.notFound("partner payout");
+    // Canonical lock order: `partners` FOR UPDATE -> `partner_payouts` FOR UPDATE.
+    await tx.execute(sql`
+      SELECT id FROM partners
+      WHERE id = ${payoutRef.partnerId} AND organization_id = ${principal.organizationId}
+      FOR UPDATE
+    `);
+    const locked = await tx.execute(sql`
+      SELECT id FROM partner_payouts
+      WHERE id = ${input.payoutId} AND organization_id = ${principal.organizationId}
+      FOR UPDATE
+    `);
+    if (!(locked.rows as unknown[]).length) throw errors.notFound("partner payout");
+    const [payout] = await tx.select().from(partnerPayouts).where(and(
+      eq(partnerPayouts.id, input.payoutId),
+      eq(partnerPayouts.organizationId, principal.organizationId),
+    )).limit(1);
+    if (!payout) throw errors.notFound("partner payout");
+    if (payout.state === "approved" || payout.state === "paid") {
+      throw new AppError("INVALID_TRANSITION", "PAYOUT_ALREADY_FINALIZED", { state: payout.state });
+    }
+    if (payout.state === "cancelled") {
+      return {
+        payoutId: payout.id,
+        state: "cancelled",
+        releasedKopeks: 0,
+      };
+    }
+    if (payout.state !== "scheduled" && payout.state !== "pending") {
+      throw new AppError("INVALID_TRANSITION", "PAYOUT_NOT_CANCELLABLE", { state: payout.state });
+    }
+    await tx.update(partnerPayouts).set({ state: "cancelled" }).where(eq(partnerPayouts.id, payout.id));
+    await appendEvent(tx, {
+      principal,
+      aggregateType: "partner_payout",
+      aggregateId: payout.id,
+      eventType: "partner_payout.cancelled",
+      reason: trimmedReason,
+      payload: {
+        payoutId: payout.id,
+        partnerId: payout.partnerId,
+        releasedKopeks: payout.amountKopeks,
+        reason: trimmedReason,
+      },
+    });
+    return {
+      payoutId: payout.id,
+      state: "cancelled",
+      releasedKopeks: payout.amountKopeks,
+    };
+  });
+}
+
 /** Settles an approved claim compensation and posts a balanced `claims_expense` / `clearing` journal. */
 export async function settleClaimCompensation(
   db: Db,
@@ -2411,17 +2607,25 @@ export async function settleClaimCompensation(
     actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
   }, async tx => {
+    // Canonical lock order: `claims` FOR UPDATE -> `compensations` FOR UPDATE before checking state/posting journals.
+    const lockedClaim = await tx.execute(sql`
+      SELECT id FROM claims
+      WHERE id = ${input.claimId} AND organization_id = ${principal.organizationId}
+      FOR UPDATE
+    `);
+    if (!(lockedClaim.rows as unknown[]).length) throw errors.notFound("claim");
     const [claim] = await tx.select({ id: claims.id }).from(claims).where(and(
       eq(claims.id, input.claimId),
       eq(claims.organizationId, principal.organizationId),
     )).limit(1);
     if (!claim) throw errors.notFound("claim");
 
-    const compRows = await tx.select().from(compensations).where(and(
+    const lockedCompRows = await tx.select().from(compensations).where(and(
       eq(compensations.organizationId, principal.organizationId),
       eq(compensations.claimId, claim.id),
       ...(input.compensationId ? [eq(compensations.id, input.compensationId)] : []),
-    )).orderBy(desc(compensations.createdAt));
+    )).orderBy(asc(compensations.id)).for("update");
+    const compRows = [...lockedCompRows].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 
     const target = compRows.find(row => row.state === "approved") ?? compRows.find(row => row.state === "paid");
     if (!target) {
@@ -2456,6 +2660,7 @@ export async function settleClaimCompensation(
       eventType: "claim.compensation_settled",
       payload: { compensationId: target.id, amountKopeks: target.amountKopeks, journalId },
     });
+    await releaseClaimHoldsIfNoPendingCompensationsTx(tx, principal.organizationId, claim.id);
     return {
       claimId: claim.id,
       compensationId: target.id,

@@ -40,6 +40,7 @@ import { revealRegion } from "../hooks/useScrollIntoView";
 import {
   CLAIM_STATE_LABELS,
   CLAIM_TYPE_LABELS,
+  COMPENSATION_STATE_LABELS,
   EVIDENCE_PURPOSE_LABELS,
   ORDER_STATE_LABELS,
   claimStateTone,
@@ -64,6 +65,7 @@ type SupportOrder = {
   customerPhone?: string;
   customerName?: string;
   totalKopeks?: number;
+  itemsCount?: number;
 };
 
 type SupportThread = {
@@ -207,12 +209,80 @@ async function fetchPaginatedList<T>(
   return { items, totalCount, nextCursor, hasMore };
 }
 
+type ClaimCompensation = {
+  id: string;
+  amountKopeks: number;
+  state: string;
+  reason?: string | null;
+  createdAt?: string | null;
+  decidedAt?: string | null;
+  settledAt?: string | null;
+};
+
 type ClaimDetail = {
+  orderPublicNumber?: string | null;
   claim: ClaimSummary;
   items: ClaimItem[];
+  compensations: ClaimCompensation[];
   decisions: ClaimDecision[];
   evidenceHolds: EvidenceHold[];
 };
+
+type FraudSignal = {
+  id?: string;
+  severity: "high" | "medium" | "low" | string;
+  kind: string;
+  subjectType: string;
+  subjectId?: string;
+  facts?: Record<string, unknown>;
+  recommendation: string;
+  createdAt?: string;
+  occurredAt?: string;
+};
+
+const FRAUD_SEVERITY_LABELS: Record<string, string> = {
+  high: "Высокий",
+  medium: "Средний",
+  low: "Низкий",
+};
+
+const FRAUD_KIND_LABELS: Record<string, string> = {
+  claim_velocity: "Скорость претензий",
+  cancel_velocity: "Скорость отмен",
+  refund_without_delivery: "Возврат без доставки",
+  repeated_partial_delivery: "Повторная частичная доставка",
+  shared_devices: "Общие устройства",
+};
+
+const FRAUD_SUBJECT_LABELS: Record<string, string> = {
+  customer: "Клиент",
+  courier: "Курьер",
+  order: "Заказ",
+  device: "Устройство",
+};
+
+const FRAUD_RECOMMENDATION_LABELS: Record<string, string> = {
+  manual_review: "Ручная проверка",
+};
+
+function fraudSeverityTone(severity: string): BadgeTone {
+  const s = severity.toLowerCase();
+  if (s === "high") return "danger";
+  if (s === "medium") return "warn";
+  return "info";
+}
+
+function formatFraudFacts(facts?: Record<string, unknown>): string {
+  if (!facts) return "";
+  const parts: string[] = [];
+  if (typeof facts.claims === "number") parts.push(`претензий: ${facts.claims}`);
+  if (typeof facts.cancellations === "number") parts.push(`отмен: ${facts.cancellations}`);
+  if (typeof facts.partialAttempts === "number") parts.push(`частичных доставок: ${facts.partialAttempts}`);
+  if (typeof facts.actors === "number") parts.push(`сотрудников: ${facts.actors}`);
+  if (typeof facts.refundedKopeks === "number") parts.push(`возвращено: ${money(facts.refundedKopeks)}`);
+  if (typeof facts.windowDays === "number") parts.push(`период: ${facts.windowDays} дн.`);
+  return parts.join(" · ");
+}
 
 type ReviewItem = {
   id: string;
@@ -377,6 +447,7 @@ export function SupportClaimsWorkspace({
   const [loadingEarlierMessages, setLoadingEarlierMessages] = useState(false);
   // Isolate drafts per threadId so switching threads never leaks replyText or closeReason.
   const [closeReasonDrafts, setCloseReasonDrafts] = useState<Record<string, string>>({});
+  const [closeReasonError, setCloseReasonError] = useState<string | null>(null);
   const [sendingReply, setSendingReply] = useState(false);
   const [closingThread, setClosingThread] = useState(false);
   const [reopeningThread, setReopeningThread] = useState(false);
@@ -418,12 +489,19 @@ export function SupportClaimsWorkspace({
   const [hideReason, setHideReason] = useState("");
   const [submittingHide, setSubmittingHide] = useState(false);
 
+  // 5. Fraud signals (investigator / approver / admin)
+  const [fraudSignals, setFraudSignals] = useState<FraudSignal[]>([]);
+  const [loadingFraudSignals, setLoadingFraudSignals] = useState(false);
+  const [fraudSignalsError, setFraudSignalsError] = useState<string | null>(null);
+
   const threadReqRef = useRef(0);
   const claimReqRef = useRef(0);
   const threadsListReqRef = useRef(0);
   const claimsListReqRef = useRef(0);
   const reviewsReqRef = useRef(0);
+  const fraudReqRef = useRef(0);
   const searchReqRef = useRef(0);
+  const orderSearchInFlightRef = useRef(false);
   const evidenceReqRef = useRef(0);
   // The thread/claim the operator looks at right now. Refreshes after async actions must not
   // pull the selection back when another thread or claim was opened in the meantime.
@@ -525,6 +603,7 @@ export function SupportClaimsWorkspace({
       threadsListReqRef.current += 1;
       claimsListReqRef.current += 1;
       reviewsReqRef.current += 1;
+      fraudReqRef.current += 1;
       searchReqRef.current += 1;
       evidenceReqRef.current += 1;
       unsubscribe();
@@ -549,6 +628,9 @@ export function SupportClaimsWorkspace({
   const setActiveCloseReason = (value: string) => {
     if (!activeThreadId) return;
     setCloseReasonDrafts((prev) => ({ ...prev, [activeThreadId]: value }));
+    if (closeReasonError && value.trim().length >= 3) {
+      setCloseReasonError(null);
+    }
   };
 
   const closeEvidencePreview = useCallback(() => {
@@ -679,6 +761,7 @@ export function SupportClaimsWorkspace({
       setSelectedThreadId(threadId);
       selectedThreadIdRef.current = threadId;
       setThreadDetail(null);
+      setCloseReasonError(null);
       setLoadingThreadDetail(true);
       setLoadingEarlierMessages(false);
       // The draft of the thread is loaded next to the thread itself: the reply box shows it as
@@ -827,13 +910,20 @@ export function SupportClaimsWorkspace({
         if (!mountedRef.current || claimReqRef.current !== reqId) return;
 
         const claimObj = (claimRes.claim as ClaimSummary | undefined) ?? (claimRes as unknown as ClaimSummary);
+        const orderPublicNumber =
+          typeof claimRes.orderPublicNumber === "string"
+            ? claimRes.orderPublicNumber
+            : (claimObj?.orderPublicNumber ?? claimObj?.publicNumber ?? null);
         const items = unwrapList<ClaimItem>(claimRes.items, ["items"]);
+        const compensations = unwrapList<ClaimCompensation>(claimRes.compensations, ["compensations"]);
         const decisions = unwrapList<ClaimDecision>(claimRes.decisions, ["decisions"]);
         const evidenceHolds = unwrapList<EvidenceHold>(claimRes.evidenceHolds, ["evidenceHolds"]);
 
         setClaimDetail({
+          orderPublicNumber,
           claim: claimObj,
           items,
+          compensations,
           decisions,
           evidenceHolds,
         });
@@ -874,21 +964,56 @@ export function SupportClaimsWorkspace({
     }
   }, [notify]);
 
+  const canViewFraudSignals =
+    roles.includes("claims_investigator") ||
+    roles.includes("claims_approver") ||
+    roles.includes("platform_admin");
+
+  const loadFraudSignals = useCallback(async () => {
+    if (!mountedRef.current || !canViewFraudSignals) return;
+    const reqId = ++fraudReqRef.current;
+    setLoadingFraudSignals(true);
+    setFraudSignalsError(null);
+    try {
+      const res = await api<unknown>("/admin/fraud/signals");
+      if (!mountedRef.current || fraudReqRef.current !== reqId) return;
+      setFraudSignals(unwrapList<FraudSignal>(res, ["signals", "items", "data"]));
+    } catch (err) {
+      if (!mountedRef.current || fraudReqRef.current !== reqId) return;
+      if (err instanceof ApiError && err.status === 403) {
+        setFraudSignals([]);
+        setFraudSignalsError("Просмотр сигналов антифрода недоступен для текущей роли.");
+      } else {
+        const msg = formatError(err);
+        setFraudSignalsError(msg);
+        notify({ kind: "error", text: msg });
+      }
+    } finally {
+      if (mountedRef.current && fraudReqRef.current === reqId) {
+        setLoadingFraudSignals(false);
+      }
+    }
+  }, [canViewFraudSignals, notify]);
+
   useEffect(() => {
     void loadThreads();
     void loadClaims();
     void loadReviews();
-  }, [loadThreads, loadClaims, loadReviews]);
+    if (canViewFraudSignals) {
+      void loadFraudSignals();
+    }
+  }, [loadThreads, loadClaims, loadReviews, loadFraudSignals, canViewFraudSignals]);
 
   async function handleOrderSearch(e: FormEvent) {
     e.preventDefault();
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || orderSearchInFlightRef.current) return;
     const trimmed = orderQuery.trim();
     if (trimmed.length < 4) {
       notify({ kind: "error", text: "Введите минимум 4 символа номера заказа (LA-...) или телефона (+7...)" });
       return;
     }
     const reqId = ++searchReqRef.current;
+    orderSearchInFlightRef.current = true;
     setSearchingOrders(true);
     setHasSearchedOrders(true);
     try {
@@ -899,6 +1024,7 @@ export function SupportClaimsWorkspace({
       if (!mountedRef.current || searchReqRef.current !== reqId) return;
       notify({ kind: "error", text: formatError(err) });
     } finally {
+      orderSearchInFlightRef.current = false;
       if (mountedRef.current && searchReqRef.current === reqId) {
         setSearchingOrders(false);
       }
@@ -1005,9 +1131,12 @@ export function SupportClaimsWorkspace({
     // 400, so the "Закрыть обращение" button never worked.
     const reason = closeReason.trim();
     if (reason.length < 3) {
-      notify({ kind: "error", text: "Укажите причину закрытия обращения" });
+      const msg = "Укажите причину закрытия обращения (минимум 3 символа)";
+      setCloseReasonError(msg);
+      notify({ kind: "error", text: msg });
       return;
     }
+    setCloseReasonError(null);
     setClosingThread(true);
     try {
       await api(`/support/threads/${targetThreadId}/close`, {
@@ -1204,6 +1333,7 @@ export function SupportClaimsWorkspace({
     { id: "search", label: "Поиск заказа", icon: Search },
     { id: "threads", label: "Обращения клиентов", icon: MessageSquare },
     { id: "claims", label: "Претензии", icon: ShieldAlert },
+    ...(canViewFraudSignals ? [{ id: "fraud", label: "Сигналы антифрода", icon: AlertTriangle }] : []),
     { id: "reviews", label: "Отзывы", icon: Star },
   ];
 
@@ -1308,7 +1438,9 @@ export function SupportClaimsWorkspace({
                           <span className="muted row row--tight">
                             <span>
                               Создан: {dt(order.createdAt)}
+                              {order.customerName ? ` · ${order.customerName}` : ""}
                               {order.customerPhone ? ` · ${order.customerPhone}` : ""}
+                              {order.itemsCount !== undefined ? ` · Вещей: ${order.itemsCount}` : ""}
                               {order.totalKopeks !== undefined ? ` · ${money(order.totalKopeks)}` : ""}
                             </span>
                           </span>
@@ -1489,11 +1621,13 @@ export function SupportClaimsWorkspace({
                 </div>
 
                 {(threadDetail.thread.state ?? threadDetail.thread.status ?? "open") !== "closed" ? (
-                  <div className="row row--tight">
+                  <div className="row row--tight u-ai-end">
                     <Input
-                      aria-label="Причина закрытия обращения"
-                      placeholder="Причина закрытия"
+                      label="Причина закрытия обращения"
+                      className="u-flex-1"
+                      placeholder="Причина закрытия (мин. 3 символа)"
                       value={closeReason}
+                      error={closeReasonError}
                       onChange={(event) => setActiveCloseReason(event.target.value)}
                     />
                     <Button
@@ -1740,7 +1874,7 @@ export function SupportClaimsWorkspace({
                     {claims.map((c) => {
                       const status = getClaimStatus(c);
                       const isSelected = c.id === selectedClaimId;
-                      const orderRef = c.orderPublicNumber ?? c.publicNumber ?? c.orderId;
+                      const orderRef = c.orderPublicNumber ?? c.publicNumber;
                       return (
                         <Reveal as="div" key={c.id}>
                           <button
@@ -1750,7 +1884,7 @@ export function SupportClaimsWorkspace({
                           >
                             <span className="data-row__main">
                               <span className="row row--tight">
-                                <span>Заказ {orderRef}</span>
+                                <span>{orderRef ? `Заказ ${orderRef}` : `Претензия #${c.id.slice(0, 8)}`}</span>
                               </span>
                               <span className="muted row row--tight">
                                 <span>
@@ -1798,7 +1932,10 @@ export function SupportClaimsWorkspace({
                   <div className="row row--between row--tight">
                     <h3 className="section-title">
                       Претензия #{claimDetail.claim.id.slice(0, 8)} · Заказ{" "}
-                      {claimDetail.claim.orderPublicNumber ?? claimDetail.claim.publicNumber ?? claimDetail.claim.orderId}
+                      {claimDetail.claim.orderPublicNumber ??
+                        claimDetail.orderPublicNumber ??
+                        claimDetail.claim.publicNumber ??
+                        "—"}
                     </h3>
                     <Badge tone={claimStateTone(activeClaimStatus)} large>
                       {stateLabel(CLAIM_STATE_LABELS, activeClaimStatus)}
@@ -1823,7 +1960,8 @@ export function SupportClaimsWorkspace({
                 </div>
 
                 <div className="button-row">
-                  {["resolved", "decision_pending", "escalated"].includes(activeClaimStatus) && (
+                  {canDecideClaims &&
+                    ["resolved", "decision_pending", "escalated"].includes(activeClaimStatus) && (
                     <Button
                       variant="ghost"
                       onClick={() => {
@@ -1853,7 +1991,7 @@ export function SupportClaimsWorkspace({
                       </Button>
                     )}
 
-                  {canReopenClaim && (
+                  {canDecideClaims && canReopenClaim && (
                     <Button
                       variant="ghost"
                       onClick={() => {
@@ -1876,7 +2014,10 @@ export function SupportClaimsWorkspace({
                           <span className="data-row__main">
                             <span className="row row--tight">
                               <strong>
-                                {item.title ?? item.name ?? item.description ?? item.issue ?? `Позиция #${item.id.slice(0, 6)}`}
+                                {item.title ??
+                                  item.name ??
+                                  item.description ??
+                                  (item.issue ? stateLabel(CLAIM_TYPE_LABELS, item.issue) : `Позиция #${item.id.slice(0, 6)}`)}
                               </strong>
                             </span>
                             {item.description && item.title ? (
@@ -1999,6 +2140,49 @@ export function SupportClaimsWorkspace({
 
                 <div className="stack stack--tight">
                   <h4 className="section-title row row--tight">
+                    <Banknote size={15} aria-hidden="true" />
+                    <span>Компенсации по претензии</span>
+                  </h4>
+                  {claimDetail.compensations.length === 0 ? (
+                    <EmptyState
+                      icon={<Banknote size={20} aria-hidden="true" />}
+                      title="Компенсации по претензии ещё не предлагались."
+                    />
+                  ) : (
+                    <div className="data-list">
+                      {claimDetail.compensations.map((c) => {
+                        const compTone: BadgeTone =
+                          c.state === "approved" || c.state === "paid"
+                            ? "ok"
+                            : c.state === "denied" || c.state === "rejected"
+                              ? "danger"
+                              : "warn";
+                        const ts = c.settledAt ?? c.decidedAt ?? c.createdAt;
+                        return (
+                          <div className="data-row" key={c.id}>
+                            <span className="data-row__main">
+                              <span className="row row--tight">
+                                <strong className="mono">{money(c.amountKopeks)}</strong>
+                                <Badge tone={compTone}>
+                                  {stateLabel(COMPENSATION_STATE_LABELS, c.state)}
+                                </Badge>
+                                {ts ? <span className="muted">{dt(ts)}</span> : null}
+                              </span>
+                              {c.reason ? (
+                                <span className="muted row row--tight">
+                                  <span>{c.reason}</span>
+                                </span>
+                              ) : null}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="stack stack--tight">
+                  <h4 className="section-title row row--tight">
                     <FileText size={15} aria-hidden="true" />
                     <span>История решений</span>
                   </h4>
@@ -2040,7 +2224,82 @@ export function SupportClaimsWorkspace({
         </div>
       </TabPanel>
 
-      {/* 4. Модерация отзывов */}
+      {/* 4. Сигналы антифрода */}
+      {canViewFraudSignals && (
+        <TabPanel idPrefix={tabsId} id="fraud" active={activeSection === "fraud"}>
+          <Card>
+            <CardHeader
+              title={
+                <span className="row row--tight">
+                  <AlertTriangle size={18} aria-hidden="true" />
+                  <span>Сигналы антифрода</span>
+                </span>
+              }
+              subtitle="Автоматическая очередь проверки для расследователей и администраторов"
+              actions={
+                <Button
+                  variant="ghost"
+                  onClick={() => void loadFraudSignals()}
+                  disabled={loadingFraudSignals}
+                  leadingIcon={<RefreshCw size={15} aria-hidden="true" />}
+                >
+                  {loadingFraudSignals ? "Обновление..." : "Обновить"}
+                </Button>
+              }
+            />
+            <CardBody>
+              {fraudSignalsError && (
+                <div className="alert-banner u-mb-12px" role="alert">
+                  <AlertTriangle size={16} aria-hidden="true" />
+                  <span>{fraudSignalsError}</span>
+                </div>
+              )}
+              {loadingFraudSignals && fraudSignals.length === 0 ? (
+                <p className="muted">Загрузка сигналов антифрода...</p>
+              ) : fraudSignals.length === 0 ? (
+                <EmptyState
+                  icon={<AlertTriangle size={20} aria-hidden="true" />}
+                  title="Подозрительных сигналов не обнаружено."
+                />
+              ) : (
+                <div className="data-list">
+                  {fraudSignals.map((signal, idx) => {
+                    const publicNumber =
+                      typeof signal.facts?.publicNumber === "string" && signal.facts.publicNumber
+                        ? signal.facts.publicNumber
+                        : null;
+                    const factsText = formatFraudFacts(signal.facts);
+                    const ts = signal.createdAt ?? signal.occurredAt;
+                    return (
+                      <div className="data-row" key={signal.id ?? `${signal.kind}-${signal.subjectType}-${idx}`}>
+                        <span className="data-row__main">
+                          <span className="row row--tight">
+                            <Badge tone={fraudSeverityTone(signal.severity)}>
+                              {stateLabel(FRAUD_SEVERITY_LABELS, signal.severity.toLowerCase())}
+                            </Badge>
+                            <strong>{stateLabel(FRAUD_KIND_LABELS, signal.kind)}</strong>
+                            <span>· {stateLabel(FRAUD_SUBJECT_LABELS, signal.subjectType)}</span>
+                            {publicNumber ? <span className="mono">· Заказ {publicNumber}</span> : null}
+                          </span>
+                          <span className="muted row row--tight">
+                            <span>
+                              Рекомендация: {stateLabel(FRAUD_RECOMMENDATION_LABELS, signal.recommendation)}
+                              {factsText ? ` · ${factsText}` : ""}
+                              {ts ? ` · ${dt(ts)}` : ""}
+                            </span>
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </CardBody>
+          </Card>
+        </TabPanel>
+      )}
+
+      {/* 5. Модерация отзывов */}
       <TabPanel idPrefix={tabsId} id="reviews" active={activeSection === "reviews"}>
         <Card>
           <CardHeader

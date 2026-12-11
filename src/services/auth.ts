@@ -257,6 +257,17 @@ export async function principalFromToken(db: Db, token: string | undefined, requ
   };
 }
 
+export async function getUserIdentityProfile(db: Db, userId: string): Promise<{ displayName: string | null; phone: string | null }> {
+  const [user] = await db.select({
+    displayName: users.displayName,
+    phone: users.phone,
+  }).from(users).where(eq(users.id, userId)).limit(1);
+  return {
+    displayName: user?.displayName ?? null,
+    phone: user?.phone ?? null,
+  };
+}
+
 export async function logout(db: Db, token: string | undefined) {
   if (!token) return { ok: true };
   await db.update(sessions).set({ revokedAt: new Date() }).where(eq(sessions.tokenHash, hashToken(token)));

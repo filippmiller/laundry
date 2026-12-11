@@ -1,7 +1,7 @@
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { Db, DbLike } from "../db/client.js";
 import {
-  buildings, cities, courierShifts, customerAddresses, documentVersions, membershipRoles, memberships,
+  buildings, cities, courierShifts, customerAddresses, documentVersions, entrances, membershipRoles, memberships,
   organizations, partnerContracts, partnerPriceVersions, partners, priceRules, seals, serviceWindows, services,
   tariffPlans, tariffVersions, users,
 } from "../db/schema.js";
@@ -177,10 +177,23 @@ async function seedDemoTenantRows(db: Db) {
     organizationId: org.id, cityId: city.id, address: "ЖК «Скандинавия», корп. 3", timezone: "Europe/Moscow",
   }).returning();
 
-  const pickupStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  const pickupEndsAt = new Date(Date.now() + 26 * 60 * 60 * 1000);
-  const deliveryStartsAt = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000);
-  const deliveryEndsAt = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000 + 2 * 60 * 60 * 1000);
+  await db.insert(entrances).values([
+    { buildingId: building1.id, label: "Подъезд 1" },
+    { buildingId: building1.id, label: "Подъезд 2" },
+    { buildingId: building2.id, label: "Подъезд 1" },
+    { buildingId: building2.id, label: "Подъезд 2" },
+  ]).onConflictDoNothing();
+
+  const hourMs = 60 * 60 * 1000;
+  const nowMs = Date.now();
+  const pickupStartsAt = new Date(nowMs + 24 * hourMs);
+  const pickupEndsAt = new Date(nowMs + 26 * hourMs);
+  const pickup2StartsAt = new Date(nowMs + 48 * hourMs);
+  const pickup2EndsAt = new Date(nowMs + 50 * hourMs);
+  const deliveryStartsAt = new Date(nowMs + 96 * hourMs);
+  const deliveryEndsAt = new Date(nowMs + 98 * hourMs);
+  const delivery2StartsAt = new Date(nowMs + 120 * hourMs);
+  const delivery2EndsAt = new Date(nowMs + 122 * hourMs);
 
   const [pickup1] = await db.insert(serviceWindows).values({
     organizationId: org.id, buildingId: building1.id, kind: "pickup", isShared: true,
@@ -192,12 +205,28 @@ async function seedDemoTenantRows(db: Db) {
   }).returning();
   await db.insert(serviceWindows).values([
     {
+      organizationId: org.id, buildingId: building1.id, kind: "pickup", isShared: true,
+      startsAt: pickup2StartsAt, endsAt: pickup2EndsAt, capacityOrders: 200, feeKopeks: 0, status: "open",
+    },
+    {
+      organizationId: org.id, buildingId: building1.id, kind: "delivery", isShared: true,
+      startsAt: delivery2StartsAt, endsAt: delivery2EndsAt, capacityOrders: 200, feeKopeks: 0, status: "open",
+    },
+    {
       organizationId: org.id, buildingId: building2.id, kind: "pickup", isShared: true,
       startsAt: pickupStartsAt, endsAt: pickupEndsAt, capacityOrders: 200, feeKopeks: 0, status: "open",
     },
     {
+      organizationId: org.id, buildingId: building2.id, kind: "pickup", isShared: true,
+      startsAt: pickup2StartsAt, endsAt: pickup2EndsAt, capacityOrders: 200, feeKopeks: 0, status: "open",
+    },
+    {
       organizationId: org.id, buildingId: building2.id, kind: "delivery", isShared: true,
       startsAt: deliveryStartsAt, endsAt: deliveryEndsAt, capacityOrders: 200, feeKopeks: 0, status: "open",
+    },
+    {
+      organizationId: org.id, buildingId: building2.id, kind: "delivery", isShared: true,
+      startsAt: delivery2StartsAt, endsAt: delivery2EndsAt, capacityOrders: 200, feeKopeks: 0, status: "open",
     },
   ]);
 

@@ -2,7 +2,7 @@ import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { DbLike } from "../db/client.js";
 import type { Principal, Role } from "../core/context.js";
 import {
-  courierShifts, customerAddresses, memberships, membershipRoles, orderLines, partnerCreditNotes, partnerDisputes,
+  courierShifts, customerAddresses, entrances, memberships, membershipRoles, orderLines, partnerCreditNotes, partnerDisputes,
   partnerInvoiceLines, partnerPayouts, partnerServiceAccruals, partners, seals, serviceWindows, users,
 } from "../db/schema.js";
 import { createQuote } from "./quotes.js";
@@ -339,30 +339,50 @@ async function ensureWindows(
       gt(serviceWindows.endsAt, now),
     )).orderBy(asc(serviceWindows.startsAt), asc(serviceWindows.id));
 
-    const pickup = open.find(window => window.kind === "pickup");
-    const delivery = open.find(window => window.kind === "delivery");
+    const pickups = open.filter(window => window.kind === "pickup");
+    const deliveries = open.filter(window => window.kind === "delivery");
+    const hourMs = 60 * 60 * 1000;
 
     const created: Record<string, { id: string; startsAt: Date; endsAt: Date }> = {};
-    for (const [kind, existing] of [["pickup", pickup], ["delivery", delivery]] as const) {
-      if (existing) {
-        created[kind] = { id: existing.id, startsAt: existing.startsAt, endsAt: existing.endsAt };
-        continue;
+    for (const [kind, existingList, firstOffsetHours, secondOffsetHours] of [
+      ["pickup", pickups, 24, 48],
+      ["delivery", deliveries, 96, 120],
+    ] as const) {
+      let primary = existingList[0];
+      if (!primary) {
+        const startsAt = new Date(now.getTime() + firstOffsetHours * hourMs);
+        const [window] = await db.insert(serviceWindows).values({
+          organizationId,
+          buildingId: building.id,
+          kind,
+          isShared: true,
+          startsAt,
+          endsAt: new Date(startsAt.getTime() + 2 * hourMs),
+          capacityOrders: 200,
+          feeKopeks: 0,
+          status: "open",
+        }).returning();
+        primary = window;
       }
-      const startsAt = kind === "pickup"
-        ? new Date(now.getTime() + 24 * 60 * 60 * 1000)
-        : new Date(now.getTime() + 4 * 24 * 60 * 60 * 1000);
-      const [window] = await db.insert(serviceWindows).values({
-        organizationId,
-        buildingId: building.id,
-        kind,
-        isShared: true,
-        startsAt,
-        endsAt: new Date(startsAt.getTime() + 2 * 60 * 60 * 1000),
-        capacityOrders: 30,
-        feeKopeks: 0,
-        status: "open",
-      }).returning();
-      created[kind] = { id: window.id, startsAt: window.startsAt, endsAt: window.endsAt };
+      if (existingList.length < 2) {
+        const secondStartMs = Math.max(
+          now.getTime() + secondOffsetHours * hourMs,
+          primary.startsAt.getTime() + 24 * hourMs,
+        );
+        const startsAt = new Date(secondStartMs);
+        await db.insert(serviceWindows).values({
+          organizationId,
+          buildingId: building.id,
+          kind,
+          isShared: true,
+          startsAt,
+          endsAt: new Date(startsAt.getTime() + 2 * hourMs),
+          capacityOrders: 200,
+          feeKopeks: 0,
+          status: "open",
+        });
+      }
+      created[kind] = { id: primary.id, startsAt: primary.startsAt, endsAt: primary.endsAt };
     }
 
     result.push({
@@ -668,10 +688,11 @@ async function seedPartnerMoney(
       eq(partnerPayouts.reference, payoutReference),
     ))
     .limit(1);
-  if (!existingPayout && availableKopeks > 0) {
+  const payoutKopeks = Math.floor(availableKopeks * 0.6);
+  if (!existingPayout && payoutKopeks > 0) {
     await createPartnerPayout(db, context.principals.finance, {
       partnerId: context.partnerId,
-      amountKopeks: availableKopeks,
+      amountKopeks: payoutKopeks,
       reference: payoutReference,
       key: `demo-book-${tag}-payout`,
     });
@@ -980,6 +1001,16 @@ export async function seedDemoTenantBook(
   return seedDemoBook(db, context);
 }
 
+/** Ensures every building has standard entrances so Address Book works out of the box. */
+async function ensureEntrances(db: DbLike, buildingList: Array<{ id: string }>): Promise<void> {
+  const labels = ["Подъезд 1", "Подъезд 2"];
+  for (const building of buildingList) {
+    await db.insert(entrances).values(
+      labels.map(label => ({ buildingId: building.id, label })),
+    ).onConflictDoNothing();
+  }
+}
+
 /**
  * Builds the demo-book context from the tenant the base seed created.
  */
@@ -997,6 +1028,7 @@ export async function buildDemoBookContext(
 ): Promise<DemoBookContext> {
   if (!input.tariffVersionId) throw new Error("DEMO_TARIFF_VERSION_MISSING");
   if (!input.serviceId) throw new Error("DEMO_SERVICE_MISSING");
+  await ensureEntrances(db, input.buildings);
   const windows = await ensureWindows(db, input.organizationId, input.buildings);
   const [anna, courier, dispatcher, partner, partnerFinance, finance, support, claimsApprover] = await Promise.all([
     principalForRole(db, input.organizationId, "customer"),

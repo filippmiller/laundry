@@ -1,6 +1,6 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import type { Principal } from "../core/context.js";
+import { hasRole, ROLE_GROUPS, type Principal } from "../core/context.js";
 import { customerInvoices, intakeManifests, orders } from "../db/schema.js";
 import { renderRussianDocument, type RussianDocumentDto, type RussianDocumentKind } from "./finance.js";
 
@@ -12,14 +12,37 @@ export type DocumentKind = RussianDocumentKind;
  */
 export type DocumentDto = RussianDocumentDto & { orderPublicNumber?: string };
 
+function formatIntakeReceiptLineName(name: string): string {
+  if (name.startsWith("bag:")) {
+    const code = name.slice(4).trim();
+    return code ? `Мешок № ${code}` : "Мешок";
+  }
+  return name;
+}
+
 async function resolveOrderPublicNumber(
   db: Db,
   organizationId: string,
   kind: DocumentKind,
   id: string,
+  isOrgViewer: boolean,
 ): Promise<string | undefined> {
+  if (kind === "partner_act") return undefined;
+  if (kind === "upd_draft") {
+    if (!isOrgViewer) return undefined;
+    const [invoice] = await db.select({ orderId: customerInvoices.orderId }).from(customerInvoices)
+      .where(and(
+        eq(customerInvoices.organizationId, organizationId),
+        or(eq(customerInvoices.id, id), eq(customerInvoices.orderId, id)),
+      )).limit(1);
+    if (!invoice) return undefined;
+    const [order] = await db.select({ publicNumber: orders.publicNumber }).from(orders)
+      .where(and(eq(orders.organizationId, organizationId), eq(orders.id, invoice.orderId))).limit(1);
+    return order?.publicNumber;
+  }
+
   const candidateOrderIds: string[] = [id];
-  if (kind === "customer_invoice" || kind === "upd_draft") {
+  if (kind === "customer_invoice") {
     const [invoice] = await db.select({ orderId: customerInvoices.orderId }).from(customerInvoices)
       .where(and(eq(customerInvoices.organizationId, organizationId), eq(customerInvoices.id, id))).limit(1);
     if (invoice) candidateOrderIds.push(invoice.orderId);
@@ -44,7 +67,26 @@ export async function renderDocument(
   principal: Principal,
   input: { kind: DocumentKind; id: string },
 ): Promise<DocumentDto> {
-  const document = await renderRussianDocument(db, principal, input);
-  const orderPublicNumber = await resolveOrderPublicNumber(db, principal.organizationId, input.kind, input.id);
+  const isOrgViewer = hasRole(principal, ...ROLE_GROUPS.finance, ...ROLE_GROUPS.support, ...ROLE_GROUPS.admin);
+  const rawDocument = await renderRussianDocument(db, principal, input);
+  const document = input.kind === "intake_receipt"
+    ? {
+      ...rawDocument,
+      lines: rawDocument.lines.map(line => ({
+        ...line,
+        name: formatIntakeReceiptLineName(line.name),
+      })),
+    }
+    : rawDocument;
+  if (input.kind === "partner_act" || (input.kind === "upd_draft" && !isOrgViewer)) {
+    return document;
+  }
+  const orderPublicNumber = await resolveOrderPublicNumber(
+    db,
+    principal.organizationId,
+    input.kind,
+    input.id,
+    isOrgViewer,
+  );
   return { ...document, ...(orderPublicNumber ? { orderPublicNumber } : {}) };
 }

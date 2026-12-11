@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Download, ShieldCheck, UserRound } from "lucide-react";
 import { api, dt } from "../api";
 import { invalidateAuthSession } from "../lib/session-lifecycle";
-import { formatError } from "../labels";
+import { formatError, ROLE_LABELS, stateLabel } from "../labels";
 import type { Me, Notice } from "../types";
 import { ModalDialog } from "./ModalDialog";
 import { Badge, Button, EmptyState, Skeleton } from "./ui";
@@ -57,19 +57,29 @@ function exportSections(roles: string[]): string[] {
  */
 export function ProfilePanel({
   open,
+  me,
   onClose,
   notify,
 }: {
   open: boolean;
+  me?: Me | null;
   onClose: () => void;
   notify: (notice: Notice) => void;
 }) {
   const [sessions, setSessions] = useState<SessionDto[] | null>(null);
-  const [roles, setRoles] = useState<string[] | null>(null);
+  const [profileMe, setProfileMe] = useState<Me | null>(me ?? null);
+  const [roles, setRoles] = useState<string[] | null>(me?.roles ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [revoking, setRevoking] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (me) {
+      setProfileMe(me);
+      setRoles(me.roles ?? []);
+    }
+  }, [me]);
 
   const loadSessions = useCallback(async () => {
     setLoading(true);
@@ -92,13 +102,16 @@ export function ProfilePanel({
   // asks who it is showing the export to instead of guessing from the current screen.
   const loadRoles = useCallback(async () => {
     try {
-      const me = await api<Me>("/me");
-      setRoles(me.roles ?? []);
+      const freshMe = await api<Me>("/me");
+      setProfileMe(freshMe);
+      setRoles(freshMe.roles ?? []);
     } catch {
       // The roles only label the sections; a failed lookup must not block the download itself.
-      setRoles(null);
+      if (!me) {
+        setRoles(null);
+      }
     }
-  }, []);
+  }, [me]);
 
   useEffect(() => {
     if (!open) return;
@@ -151,11 +164,46 @@ export function ProfilePanel({
     }
   };
 
-  const sections = roles ? exportSections(roles) : EXPORT_SECTIONS.map(section => section.label);
+  const activeRoles = roles ?? profileMe?.roles ?? [];
+  const sections = activeRoles.length > 0 ? exportSections(activeRoles) : EXPORT_SECTIONS.map(section => section.label);
 
   return (
     <ModalDialog open={open} title="Мои данные и сессии" onClose={onClose}>
       <div className="stack">
+        <section aria-labelledby="profile-summary-heading">
+          <h3 id="profile-summary-heading" className="panel-title">
+            <UserRound size={18} aria-hidden="true" /> Профиль пользователя
+          </h3>
+          <div className="panel-muted stack stack--tight">
+            <div className="kv">
+              <div className="kv__row">
+                <span className="kv__key">Имя</span>
+                <span className="kv__value">{profileMe?.displayName?.trim() || "Не указано"}</span>
+              </div>
+              <div className="kv__row">
+                <span className="kv__key">Телефон</span>
+                <span className="kv__value mono">{profileMe?.phone?.trim() || "—"}</span>
+              </div>
+              <div className="kv__row">
+                <span className="kv__key">Роли</span>
+                <span className="kv__value">
+                  <span className="row row--tight row--end">
+                    {activeRoles.length > 0 ? (
+                      activeRoles.map(role => (
+                        <Badge key={role} tone="neutral">
+                          {stateLabel(ROLE_LABELS, role)}
+                        </Badge>
+                      ))
+                    ) : (
+                      "—"
+                    )}
+                  </span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section aria-labelledby="profile-export-heading">
           <h3 id="profile-export-heading" className="panel-title">
             <Download size={18} aria-hidden="true" /> Выгрузка персональных данных

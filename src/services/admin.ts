@@ -10,7 +10,12 @@ import { hashRequest, withIdempotencyFlat } from "../core/idempotency.js";
 
 const ADMIN_ROLES: Role[] = ["platform_admin"];
 const AUDIT_ROLES: Role[] = ["platform_admin", "security_auditor"];
-const PRIVILEGED_ROLES: Role[] = ["platform_admin", "security_auditor", "claims_approver", "platform_finance"];
+const PRIVILEGED_ROLES = new Set<Role>([
+  "platform_admin",
+  "security_auditor",
+  "claims_approver",
+  "platform_finance",
+]);
 
 async function writeAudit(
   tx: Db,
@@ -139,9 +144,11 @@ export async function grantRole(
   input: { userId: string; role: Role; reason: string; key: string },
 ) {
   assertRole(principal, ...ADMIN_ROLES);
-  if (input.userId === principal.userId && PRIVILEGED_ROLES.includes(input.role)) {
-    // Granting yourself a privileged role is auditable but never a silent self-escalation shortcut.
-    throw new AppError("FORBIDDEN", "SELF_ROLE_GRANT");
+  if (input.userId === principal.userId) {
+    throw new AppError(
+      "FORBIDDEN",
+      PRIVILEGED_ROLES.has(input.role) ? "SELF_ROLE_GRANT" : "SELF_ACTION_FORBIDDEN",
+    );
   }
   return withIdempotencyFlat(db, {
     organizationId: principal.organizationId, scope: "admin:grant_role", key: input.key, actorId: principal.userId,
@@ -211,6 +218,15 @@ export async function revokeRole(
   input: { userId: string; role: Role; reason: string; key: string },
 ) {
   assertRole(principal, ...ADMIN_ROLES);
+  if (input.userId === principal.userId) {
+    if (input.role === "platform_admin") {
+      // Preserve LAST_ADMIN error precedence when removing the sole active administrator,
+      // then still fail-closed with SELF_ACTION_FORBIDDEN so self-revocation is never allowed.
+      const membership = await membershipFor(db, principal, input.userId);
+      await assertNotLastActiveAdmin(db, principal.organizationId, membership.id);
+    }
+    throw new AppError("FORBIDDEN", "SELF_ACTION_FORBIDDEN");
+  }
   return withIdempotencyFlat(db, {
     organizationId: principal.organizationId, scope: "admin:revoke_role", key: input.key, actorId: principal.userId,
     requestHash: hashRequest({ ...input, actorId: principal.userId }),
@@ -241,8 +257,11 @@ export async function setMembershipState(
   input: { userId: string; state: "active" | "suspended" | "revoked"; reason: string; key: string },
 ) {
   assertRole(principal, ...ADMIN_ROLES);
-  if (input.userId === principal.userId && input.state !== "active") {
-    throw new AppError("FORBIDDEN", "SELF_SUSPENSION");
+  if (input.userId === principal.userId) {
+    throw new AppError(
+      "FORBIDDEN",
+      input.state !== "active" ? "SELF_SUSPENSION" : "SELF_ACTION_FORBIDDEN",
+    );
   }
   return withIdempotencyFlat(db, {
     organizationId: principal.organizationId,
@@ -289,6 +308,9 @@ export async function revokeSession(
       eq(sessions.organizationId, principal.organizationId),
     )).limit(1);
     if (!session) throw errors.notFound("session");
+    if (principal.sessionId && session.id === principal.sessionId) {
+      throw new AppError("FORBIDDEN", "SELF_ACTION_FORBIDDEN");
+    }
     await tx.update(sessions).set({ revokedAt: new Date() }).where(eq(sessions.id, session.id));
     await writeAudit(tx, principal, {
       action: "admin.session_revoked", resourceType: "session", resourceId: session.id,

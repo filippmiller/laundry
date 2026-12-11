@@ -80,49 +80,15 @@
     content-visibility: visible;
   }
 
-  /* A responsive grid of metric tiles.
-     `minmax(min(170px, 100%), 1fr)` and not `minmax(170px, 1fr)`: a plain 170 px track is
-     wider than the container at 200 % zoom on a phone, and the document then scrolls sideways
-     (MA-03 / MA-10). */
-  .stats-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
-    gap: var(--space-3);
-    min-inline-size: 0;
-  }
-
-  .panel-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: var(--space-3);
-    flex-wrap: wrap;
-    margin-block-end: var(--space-4);
-  }
-
-  .panel-title {
-    font-size: clamp(var(--text-xl), 2vw, 1.55rem);
-    font-weight: 700;
-    letter-spacing: var(--tracking-tight);
-    line-height: var(--leading-tight);
-    /* A long word in a heading must not push the card past the viewport.
-       `anywhere` also lowers the intrinsic width of the heading, so the card
-       itself may shrink. */
-    overflow-wrap: anywhere;
-  }
-
-  .panel-subtitle {
-    margin-block-start: 4px;
-    font-size: var(--text-ui);
-    color: var(--ink-secondary);
-    max-inline-size: 65ch;
-  }
-
   .panel-actions {
     display: flex;
     align-items: center;
     gap: var(--space-2);
     flex-wrap: wrap;
+  }
+
+  .panel-body {
+    min-inline-size: 0;
   }
 
   .panel-body > * + * {
@@ -646,12 +612,20 @@
   /* Native select needs an explicit chevron; appearance:none removes it. */
   .field select,
   .select {
+    -webkit-appearance: none;
+    -moz-appearance: none;
     appearance: none;
     padding-inline-end: var(--space-8);
+    background-color: var(--bg-surface);
     background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%234e5b6b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
     background-position: right var(--space-3) center;
     cursor: pointer;
+  }
+
+  .field select::-ms-expand,
+  .select::-ms-expand {
+    display: none;
   }
 
   .check-row {
@@ -701,7 +675,7 @@
     z-index: var(--z-sticky);
     display: flex;
     flex-wrap: nowrap;
-    gap: var(--space-2);
+    gap: var(--space-1);
     margin-block-end: var(--space-4);
     background: var(--tab-bar-surface);
     border-block-end: 1px solid var(--border-hairline);
@@ -716,6 +690,12 @@
     overscroll-behavior-x: contain;
   }
 
+  .auth-split .tab-bar {
+    position: static;
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+
   .tab-bar::-webkit-scrollbar {
     display: none;
   }
@@ -724,11 +704,19 @@
   button.tab-btn {
     flex: none;
     scroll-snap-align: start;
+    padding-inline: var(--space-3);
+    gap: var(--space-1);
     background: transparent;
     color: var(--ink-secondary);
     border-color: transparent;
     border-radius: var(--radius-pill);
     font-weight: 500;
+  }
+
+  button.tab-btn[aria-selected="false"],
+  button.tab-btn[aria-selected="false"]:focus,
+  button.tab-btn[aria-selected="false"]:focus-visible {
+    outline: none;
   }
 
   button.tab-btn:hover:not(:disabled) {
@@ -786,9 +774,10 @@
 
   .stats-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
     gap: var(--space-3);
     margin-block: var(--space-4);
+    min-inline-size: 0;
   }
 
   .stat-tile {
@@ -840,12 +829,13 @@
 
   .stat-value {
     font-family: var(--font-mono);
-    font-size: 1.5rem;
+    font-size: clamp(1.1rem, 1.3vw, 1.45rem);
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.02em;
     color: var(--ink-primary);
-    line-height: 1.1;
+    line-height: 1.15;
+    white-space: nowrap;
   }
 
   .stat-tile__hint {
@@ -971,23 +961,12 @@
   .table-wrap {
     overflow-x: auto;
     inline-size: 100%;
+    min-inline-size: 0;
+    max-inline-size: 100%;
     border: 1px solid var(--border-hairline);
     border-radius: var(--radius-md);
     background: var(--bg-surface);
     overscroll-behavior-x: contain;
-    /* A table that is wider than the screen used to scroll sideways without any hint: on iOS
-       the scrollbar is hidden until the swipe, so the columns were silently cut off (MA-27).
-       The two `local` gradients travel with the content and cover the shadows, so a shadow is
-       visible only on the side that still has content to scroll to. */
-    background-image:
-      linear-gradient(to right, var(--bg-surface), rgba(255, 255, 255, 0)),
-      linear-gradient(to left, var(--bg-surface), rgba(255, 255, 255, 0)),
-      radial-gradient(farthest-side at 0 50%, var(--shadow-hairline, rgba(15, 26, 36, 0.16)), transparent),
-      radial-gradient(farthest-side at 100% 50%, var(--shadow-hairline, rgba(15, 26, 36, 0.16)), transparent);
-    background-position: left center, right center, left center, right center;
-    background-repeat: no-repeat;
-    background-size: 32px 100%, 32px 100%, 12px 100%, 12px 100%;
-    background-attachment: local, local, scroll, scroll;
   }
 
   table.clean-table {
@@ -1002,6 +981,16 @@
     padding: var(--space-3) var(--space-4);
     border-block-end: 1px solid var(--border-subtle);
     vertical-align: top;
+  }
+
+  table.clean-table th:first-child,
+  table.clean-table td:first-child {
+    padding-inline-start: var(--space-4);
+  }
+
+  table.clean-table th:last-child,
+  table.clean-table td:last-child {
+    padding-inline-end: var(--space-4);
   }
 
   table.clean-table thead th {
@@ -1114,10 +1103,11 @@
     line-height: var(--leading-snug);
   }
 
-  /* -- Toast (top-right stack) ------------------------------------------ */
+  /* -- Toast (bottom-right stack) --------------------------------------- */
   .toast-region {
     position: fixed;
-    inset-block-start: calc(var(--topbar-height) + var(--safe-top) + var(--space-3));
+    inset-block-start: auto;
+    inset-block-end: calc(var(--safe-bottom) + var(--space-4));
     inset-inline-end: calc(var(--safe-right) + var(--space-4));
     z-index: var(--z-toast);
     display: flex;
@@ -1128,14 +1118,6 @@
        (MA-26). */
     inline-size: min(380px, calc(100% - var(--space-8)));
     pointer-events: none;
-  }
-
-  /* The compact topbar is 56 px, so the region has to follow it down
-     (MA-32). */
-  @media (max-width: 640px) {
-    .toast-region {
-      inset-block-start: calc(var(--topbar-height-compact) + var(--safe-top) + var(--space-3));
-    }
   }
 
   .toast {
@@ -1709,5 +1691,14 @@
   .skeleton--block {
     block-size: 100%;
     min-block-size: 72px;
+  }
+
+  .role-chip,
+  .inline-nowrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: nowrap;
+    white-space: nowrap;
   }
 }

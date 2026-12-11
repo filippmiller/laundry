@@ -249,6 +249,9 @@ export function FinanceWorkspace({
   const [chargebackTarget, setChargebackTarget] = useState<PaymentIntentItem | null>(null);
   const [chargebackReason, setChargebackReason] = useState("");
 
+  const [cancelPayoutTarget, setCancelPayoutTarget] = useState<PartnerPayoutItem | null>(null);
+  const [cancelPayoutReason, setCancelPayoutReason] = useState("");
+
   const [{ start: initialStart, end: initialEnd }] = useState(defaultPeriodDates);
   const [partnerId, setPartnerId] = useState(() => demo?.partners?.[0]?.id ?? "");
   const [periodStart, setPeriodStart] = useState(initialStart);
@@ -321,6 +324,7 @@ export function FinanceWorkspace({
   const refundAmountId = useId();
   const refundReasonId = useId();
   const chargebackReasonId = useId();
+  const cancelPayoutReasonId = useId();
   const chargebackSearchId = useId();
   const chargebackStateId = useId();
 
@@ -704,6 +708,32 @@ export function FinanceWorkspace({
       } else {
         notify({ kind: "error", text: formatError(err) });
       }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const submitCancelPayout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelPayoutTarget) return;
+    const reason = cancelPayoutReason.trim();
+    if (reason.length < 3) {
+      notify({ kind: "error", text: "Укажите причину отмены выплаты (минимум 3 символа)" });
+      return;
+    }
+    setBusyAction(`payout-${cancelPayoutTarget.id}`);
+    try {
+      await api(`/finance/partner-payouts/${encodeURIComponent(cancelPayoutTarget.id)}/cancel`, {
+        method: "POST",
+        key: newKey(),
+        body: { reason },
+      });
+      notify({ kind: "ok", text: "Выплата отменена, резерв освобождён" });
+      setCancelPayoutTarget(null);
+      setCancelPayoutReason("");
+      notifyPartnerMoneyChanged();
+    } catch (err) {
+      notify({ kind: "error", text: formatError(err) });
     } finally {
       setBusyAction(null);
     }
@@ -1533,15 +1563,29 @@ export function FinanceWorkspace({
                       <td className="mono">{dt(p.createdAt)}</td>
                       <td>
                         {canApprove ? (
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            disabled={isBusy}
-                            leadingIcon={<CheckCircle2 size={15} aria-hidden="true" />}
-                            onClick={() => void approvePartnerPayout(p)}
-                          >
-                            Одобрить выплату
-                          </Button>
+                          <div className="button-row u-mbl-0px">
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              disabled={isBusy}
+                              leadingIcon={<CheckCircle2 size={15} aria-hidden="true" />}
+                              onClick={() => void approvePartnerPayout(p)}
+                            >
+                              Одобрить выплату
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={isBusy}
+                              leadingIcon={<XCircle size={15} aria-hidden="true" />}
+                              onClick={() => {
+                                setCancelPayoutTarget(p);
+                                setCancelPayoutReason("");
+                              }}
+                            >
+                              Отменить выплату
+                            </Button>
+                          </div>
                         ) : (
                           <span className="muted">—</span>
                         )}
@@ -1755,10 +1799,11 @@ export function FinanceWorkspace({
                 onChange={e => setRefundAmountRub(e.target.value)}
               />
             </div>
-            <div>
+            <div className="field">
               <label htmlFor={refundReasonId}>Причина возврата (минимум 3 символа)</label>
               <textarea
                 id={refundReasonId}
+                className="textarea"
                 rows={3}
                 required
                 minLength={3}
@@ -1796,10 +1841,11 @@ export function FinanceWorkspace({
               Платёж: <span className="mono">{chargebackTarget.id}</span> ({" "}
               <span className="mono">{money(chargebackTarget.amountKopeks)}</span>)
             </div>
-            <div>
+            <div className="field">
               <label htmlFor={chargebackReasonId}>Причина оспаривания (минимум 3 символа)</label>
               <textarea
                 id={chargebackReasonId}
+                className="textarea"
                 rows={3}
                 required
                 minLength={3}
@@ -1821,6 +1867,51 @@ export function FinanceWorkspace({
                 Зарегистрировать чарджбэк
               </Button>
               <Button variant="ghost" onClick={() => setChargebackTarget(null)}>
+                Отмена
+              </Button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Cancel Partner Payout Modal */}
+      <ModalDialog
+        open={cancelPayoutTarget !== null}
+        title="Отмена выплаты партнёру"
+        onClose={() => setCancelPayoutTarget(null)}
+      >
+        {cancelPayoutTarget && (
+          <form className="u-grid u-gap-12px" onSubmit={e => void submitCancelPayout(e)}>
+            <div className="muted">
+              Партнёр: <strong>{partnerNames.get(cancelPayoutTarget.partnerId) ?? "Партнёр"}</strong> · Сумма:{" "}
+              <span className="mono">{money(cancelPayoutTarget.amountKopeks)}</span>
+            </div>
+            <div className="field">
+              <label htmlFor={cancelPayoutReasonId}>Причина отмены (минимум 3 символа)</label>
+              <textarea
+                id={cancelPayoutReasonId}
+                className="textarea"
+                rows={3}
+                required
+                minLength={3}
+                value={cancelPayoutReason}
+                onChange={e => setCancelPayoutReason(e.target.value)}
+                placeholder="Укажите причину отмены запланированной выплаты"
+              />
+            </div>
+            <div className="button-row u-mbl-0px">
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={
+                  busyAction === `payout-${cancelPayoutTarget.id}` ||
+                  cancelPayoutReason.trim().length < 3
+                }
+                leadingIcon={<XCircle size={16} aria-hidden="true" />}
+              >
+                Подтвердить отмену
+              </Button>
+              <Button variant="ghost" onClick={() => setCancelPayoutTarget(null)}>
                 Отмена
               </Button>
             </div>

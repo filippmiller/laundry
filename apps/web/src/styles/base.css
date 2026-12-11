@@ -54,6 +54,16 @@
     letter-spacing: inherit;
   }
 
+  select {
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    appearance: none;
+  }
+
+  select::-ms-expand {
+    display: none;
+  }
+
   button {
     cursor: pointer;
     background: none;

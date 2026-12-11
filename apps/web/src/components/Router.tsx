@@ -11,6 +11,9 @@ const CustomerWorkspace = lazy(() =>
 const CourierWorkspace = lazy(() =>
   import("../workspaces/CourierWorkspace").then(m => ({ default: m.CourierWorkspace })),
 );
+const FieldOpsWorkspace = lazy(() =>
+  import("../workspaces/FieldOpsWorkspace").then(m => ({ default: m.FieldOpsWorkspace })),
+);
 const PartnerWorkspace = lazy(() =>
   import("../workspaces/PartnerWorkspace").then(m => ({ default: m.PartnerWorkspace })),
 );
@@ -83,17 +86,22 @@ export function Router({
   onWorkspaceMounted?: (key: WorkspaceKey | null, navGen: number) => void;
 }) {
   function workspaceFor(key: WorkspaceKey) {
+    const actorScope = me.organizationId && me.userId ? `${me.organizationId}:${me.userId}` : undefined;
     switch (key) {
       case "customer":
-        return <CustomerWorkspace demo={demo} notify={setNotice} />;
+        return <CustomerWorkspace demo={demo} notify={setNotice} actorScope={actorScope} />;
       case "courier":
         return <CourierWorkspace demo={demo} notify={setNotice} />;
+      case "transport":
+        return <FieldOpsWorkspace mode="driver" notify={setNotice} />;
+      case "hub":
+        return <FieldOpsWorkspace mode="hub" notify={setNotice} />;
       case "partner":
         return <PartnerWorkspace notify={setNotice} roles={me.roles} />;
       case "dispatcher":
         return <DispatcherWorkspace notify={setNotice} roles={me.roles} />;
       case "admin":
-        return <AdminWorkspace notify={setNotice} roles={me.roles} />;
+        return <AdminWorkspace notify={setNotice} roles={me.roles} currentUserId={me.userId} />;
       case "finance":
         return <FinanceWorkspace demo={demo} notify={setNotice} roles={me.roles} />;
       case "support":
@@ -101,7 +109,7 @@ export function Router({
           <SupportClaimsWorkspace
             notify={setNotice}
             roles={me.roles}
-            actorScope={me.organizationId && me.userId ? `${me.organizationId}:${me.userId}` : undefined}
+            actorScope={actorScope}
           />
         );
       default:

@@ -44,6 +44,10 @@ export function Shell({
   const active = workspaces.find(item => item.key === activeWorkspace) ?? null;
 
   useEffect(() => {
+    if (!me) setRailOpen(false);
+  }, [me]);
+
+  useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(max-width: 768px)");
     const update = () => {
@@ -250,15 +254,15 @@ export function Shell({
         Перейти к основному содержимому
       </a>
 
-      <div className="app-frame">
+      <div className={me ? "app-frame" : "app-frame app-frame--auth"}>
         <aside
           ref={railRef}
           className="rail"
           id="app-rail"
           aria-label="Разделы кабинета"
           tabIndex={-1}
-          inert={isMobile && !railOpen ? true : undefined}
-          aria-hidden={isMobile && !railOpen ? true : undefined}
+          inert={!me || (isMobile && !railOpen) ? true : undefined}
+          aria-hidden={!me || (isMobile && !railOpen) ? true : undefined}
         >
           <div className="rail__brand">
             <span className="rail__mark" aria-hidden="true">
@@ -268,6 +272,14 @@ export function Shell({
               <strong>Чисто</strong>
               <span>дворовая прачечная</span>
             </span>
+            <button
+              type="button"
+              className="rail__close"
+              aria-label="Закрыть меню"
+              onClick={() => setRailOpen(false)}
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
           </div>
 
           {workspaces.length > 0 ? (
@@ -297,24 +309,33 @@ export function Shell({
           <div className="rail__spacer" />
 
           <div className="rail__footer">
-            {me ? (
-              <div className="rail__identity">
-                <span className="rail__avatar" aria-hidden="true">
-                  {active ? <active.icon size={16} /> : <UserRound size={16} />}
-                </span>
-                <span className="rail__identity-text">
-                  <strong>{me.roles.map(role => stateLabel(ROLE_LABELS, role)).join(" · ")}</strong>
-                  <span>Демо-стенд · {shortId(me.organizationId)}</span>
-                </span>
-              </div>
-            ) : null}
+            {me ? (() => {
+              const roleSummary = me.roles.map(role => stateLabel(ROLE_LABELS, role)).join(" · ");
+              const identityTitle = me.displayName?.trim() || me.phone?.trim() || roleSummary;
+              const phoneText = me.phone?.trim();
+              return (
+                <div className="rail__identity">
+                  <span className="rail__avatar" aria-hidden="true">
+                    {active ? <active.icon size={16} /> : <UserRound size={16} />}
+                  </span>
+                  <span className="rail__identity-text">
+                    <strong>{identityTitle}</strong>
+                    {phoneText && phoneText !== identityTitle ? <span>{phoneText}</span> : null}
+                    <span>{roleSummary || `Демо-стенд · ${shortId(me.organizationId)}`}</span>
+                  </span>
+                </div>
+              );
+            })() : null}
             {me ? (
               <Button
                 variant="quiet"
                 block
                 className="rail__logout"
                 leadingIcon={<LogOut size={16} aria-hidden="true" />}
-                onClick={logout}
+                onClick={() => {
+                  setRailOpen(false);
+                  logout();
+                }}
               >
                 Выйти
               </Button>
@@ -417,6 +438,7 @@ export function Shell({
 
       <ProfilePanel
         open={profileOpen}
+        me={me}
         onClose={() => {
           setProfileOpen(false);
           if (restoreFocusToToggleOnProfileCloseRef.current) {

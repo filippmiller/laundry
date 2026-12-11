@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import type { Db } from "../db/client.js";
+import type { Db, Tx } from "../db/client.js";
 import {
-  claimDecisions, claimItems, claims, evidenceAssets, evidenceLegalHolds, garments, orders,
+  claimDecisions, claimItems, claims, compensations, evidenceAssets, evidenceLegalHolds, garments, orders,
 } from "../db/schema.js";
 import { assertRole, hasRole, type Principal, ROLE_GROUPS } from "../core/context.js";
 import { decodeKeysetCursor, encodeKeysetCursor, escapeLikePattern, pgCursorTimestampSql } from "../core/cursor.js";
@@ -11,6 +11,78 @@ import { hashRequest, withIdempotencyFlat } from "../core/idempotency.js";
 
 /** Evidence purposes that may legally be attached to a customer claim. */
 const CLAIM_EVIDENCE_PURPOSES = new Set(["intake_condition", "delivery_proof", "claim_evidence", "qc"]);
+
+/** Claim types allowed before physical custody / intake (or after cancellation). */
+export const NON_PHYSICAL_CLAIM_TYPES = new Set(["billing", "delay", "service_quality"]);
+
+const PRE_CUSTODY_OR_CANCELLED_ORDER_STATES = new Set([
+  "confirmed",
+  "scheduled",
+  "pickup_assigned",
+  "cancelled",
+]);
+
+/**
+ * Releases active legal holds on a claim if and only if no compensations remain in
+ * `proposed` or `approved` state. Follows canonical lock order:
+ * `claims` FOR UPDATE -> `compensations` FOR UPDATE -> `evidence_assets` FOR UPDATE (id ASC).
+ */
+export async function releaseClaimHoldsIfNoPendingCompensationsTx(
+  tx: Tx,
+  organizationId: string,
+  claimId: string,
+): Promise<number> {
+  const [claim] = await tx.select({
+    id: claims.id,
+    state: claims.state,
+  }).from(claims).where(and(
+    eq(claims.id, claimId),
+    eq(claims.organizationId, organizationId),
+  )).for("update").limit(1);
+  if (!claim) return 0;
+  if (claim.state !== "resolved" && claim.state !== "denied_with_reason") {
+    return 0;
+  }
+
+  const compRows = await tx.select({
+    id: compensations.id,
+    state: compensations.state,
+  }).from(compensations).where(and(
+    eq(compensations.organizationId, organizationId),
+    eq(compensations.claimId, claimId),
+  )).orderBy(asc(compensations.id)).for("update");
+
+  const hasPendingCompensation = compRows.some(
+    row => row.state === "proposed" || row.state === "approved",
+  );
+  if (hasPendingCompensation) return 0;
+
+  const activeHolds = await tx.select({
+    id: evidenceLegalHolds.id,
+    assetId: evidenceLegalHolds.assetId,
+  }).from(evidenceLegalHolds).where(and(
+    eq(evidenceLegalHolds.organizationId, organizationId),
+    eq(evidenceLegalHolds.claimId, claimId),
+    isNull(evidenceLegalHolds.releasedAt),
+  ));
+  if (activeHolds.length === 0) return 0;
+
+  const assetIds = [...new Set(activeHolds.map(h => h.assetId))].sort();
+  await tx.select({ id: evidenceAssets.id }).from(evidenceAssets).where(and(
+    eq(evidenceAssets.organizationId, organizationId),
+    inArray(evidenceAssets.id, assetIds),
+  )).orderBy(asc(evidenceAssets.id)).for("update");
+
+  const released = await tx.update(evidenceLegalHolds)
+    .set({ releasedAt: new Date() })
+    .where(and(
+      eq(evidenceLegalHolds.organizationId, organizationId),
+      eq(evidenceLegalHolds.claimId, claimId),
+      isNull(evidenceLegalHolds.releasedAt),
+    ))
+    .returning({ id: evidenceLegalHolds.id });
+  return released.length;
+}
 
 export async function openClaim(
   db: Db,
@@ -37,6 +109,20 @@ export async function openClaim(
     )).for("share").limit(1);
     if (!order) throw errors.notFound("order");
     if (hasRole(principal, "customer") && order.customerId !== principal.userId) throw errors.notFound("order");
+    if (order.lifecycleState === "draft") {
+      throw new AppError("INVALID_TRANSITION", "CLAIM_NOT_ELIGIBLE_FOR_ORDER_STATE", {
+        state: order.lifecycleState,
+      });
+    }
+    if (
+      PRE_CUSTODY_OR_CANCELLED_ORDER_STATES.has(order.lifecycleState)
+      && !NON_PHYSICAL_CLAIM_TYPES.has(input.claimType)
+    ) {
+      throw new AppError("INVALID_TRANSITION", "CLAIM_NOT_ELIGIBLE_FOR_ORDER_STATE", {
+        state: order.lifecycleState,
+        claimType: input.claimType,
+      });
+    }
 
     // Claim items must be garments of this exact order, never another order's inventory.
     if (input.garmentIds?.length) {
@@ -191,28 +277,47 @@ export async function getClaim(db: Db, principal: Principal, claimId: string) {
     eq(claims.organizationId, principal.organizationId),
   )).limit(1);
   if (!claim) throw errors.notFound("claim");
-  const [order] = await db.select({ customerId: orders.customerId }).from(orders).where(and(
+  const [order] = await db.select({
+    customerId: orders.customerId,
+    publicNumber: orders.publicNumber,
+  }).from(orders).where(and(
     eq(orders.id, claim.orderId),
     eq(orders.organizationId, principal.organizationId),
   )).limit(1);
   const staff = hasRole(principal, ...ROLE_GROUPS.support, ...ROLE_GROUPS.admin, ...ROLE_GROUPS.dispatcher);
   if (!staff && order?.customerId !== principal.userId) throw errors.notFound("claim");
-  const items = await db.select().from(claimItems).where(eq(claimItems.claimId, claim.id));
-  const decisions = await db.select().from(claimDecisions).where(eq(claimDecisions.claimId, claim.id));
-  const holds = await db.select({
-    id: evidenceLegalHolds.id,
-    assetId: evidenceLegalHolds.assetId,
-    reason: evidenceLegalHolds.reason,
-    createdAt: evidenceLegalHolds.createdAt,
-    releasedAt: evidenceLegalHolds.releasedAt,
-  }).from(evidenceLegalHolds).where(eq(evidenceLegalHolds.claimId, claim.id));
-  return { claim, items, decisions, evidenceHolds: holds };
+  const [items, decisions, holds, claimCompensations] = await Promise.all([
+    db.select().from(claimItems).where(eq(claimItems.claimId, claim.id)),
+    db.select().from(claimDecisions).where(eq(claimDecisions.claimId, claim.id)),
+    db.select({
+      id: evidenceLegalHolds.id,
+      assetId: evidenceLegalHolds.assetId,
+      reason: evidenceLegalHolds.reason,
+      createdAt: evidenceLegalHolds.createdAt,
+      releasedAt: evidenceLegalHolds.releasedAt,
+    }).from(evidenceLegalHolds).where(eq(evidenceLegalHolds.claimId, claim.id)),
+    db.select().from(compensations).where(and(
+      eq(compensations.organizationId, principal.organizationId),
+      eq(compensations.claimId, claim.id),
+    )).orderBy(desc(compensations.createdAt)),
+  ]);
+  return {
+    claim: {
+      ...claim,
+      orderPublicNumber: order?.publicNumber ?? null,
+    },
+    orderPublicNumber: order?.publicNumber ?? null,
+    items,
+    decisions,
+    evidenceHolds: holds,
+    compensations: claimCompensations,
+  };
 }
 
 export async function decideClaim(
   db: Db,
   principal: Principal,
-  input: { claimId: string; outcome: "resolved" | "denied_with_reason"; rationale: string; key: string },
+  input: { claimId: string; outcome: "resolved" | "denied_with_reason"; rationale: string; releaseLegalHold?: boolean; key: string },
 ) {
   assertRole(principal, "claims_approver", "platform_admin");
   return withIdempotencyFlat(db, {
@@ -236,25 +341,25 @@ export async function decideClaim(
     });
     await tx.update(claims).set({ state: input.outcome, version: claim.version + 1 })
       .where(and(eq(claims.id, claim.id), eq(claims.version, claim.version)));
-    const releasedHolds = await tx.update(evidenceLegalHolds)
-      .set({ releasedAt: new Date() })
-      .where(and(
-        eq(evidenceLegalHolds.organizationId, principal.organizationId),
-        eq(evidenceLegalHolds.claimId, claim.id),
-        isNull(evidenceLegalHolds.releasedAt),
-      ))
-      .returning({ id: evidenceLegalHolds.id, assetId: evidenceLegalHolds.assetId });
+    let releasedHoldCount = 0;
+    if (input.outcome === "denied_with_reason" || input.releaseLegalHold === true) {
+      releasedHoldCount = await releaseClaimHoldsIfNoPendingCompensationsTx(
+        tx,
+        principal.organizationId,
+        claim.id,
+      );
+    }
     await appendEvent(tx, {
       principal, aggregateType: "claim", aggregateId: claim.id, eventType: "claim.decided",
       payload: {
         orderId: claim.orderId,
         outcome: input.outcome,
         previousVersion: claim.version,
-        releasedHoldCount: releasedHolds.length,
+        releasedHoldCount,
       },
       reason: input.rationale,
     });
-    return { claimId: claim.id, state: input.outcome, version: claim.version + 1, releasedHoldCount: releasedHolds.length };
+    return { claimId: claim.id, state: input.outcome, version: claim.version + 1, releasedHoldCount };
   });
 }
 
