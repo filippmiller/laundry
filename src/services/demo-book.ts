@@ -2,7 +2,7 @@ import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { DbLike } from "../db/client.js";
 import type { Principal, Role } from "../core/context.js";
 import {
-  courierShifts, customerAddresses, entrances, memberships, membershipRoles, orderLines, partnerCreditNotes, partnerDisputes,
+  courierShifts, customerAddresses, entrances, memberships, membershipRoles, orderLines, orders, partnerCreditNotes, partnerDisputes,
   partnerInvoiceLines, partnerPayouts, partnerServiceAccruals, partners, seals, serviceWindows, users,
 } from "../db/schema.js";
 import { createQuote } from "./quotes.js";
@@ -890,7 +890,6 @@ export async function seedDemoBook(db: DbLike, context: DemoBookContext): Promis
         stopId: delivery.stopId,
         outcome: "recipient_unavailable",
         deliveredGarmentIds: [],
-        recipientProof: { method: "demo_confirm" },
         reason: "Получателя нет на месте",
         key: key("attempt-1"),
       });
@@ -902,7 +901,6 @@ export async function seedDemoBook(db: DbLike, context: DemoBookContext): Promis
         stopId: second.stopId,
         outcome: "recipient_unavailable",
         deliveredGarmentIds: [],
-        recipientProof: { method: "demo_confirm" },
         reason: "Получателя нет на месте",
         key: key("attempt-2"),
       });
@@ -910,11 +908,16 @@ export async function seedDemoBook(db: DbLike, context: DemoBookContext): Promis
       continue;
     }
 
+    const [orderRow] = await db.select({ handoffCode: orders.handoffCode })
+      .from(orders)
+      .where(and(eq(orders.id, order.id), eq(orders.organizationId, context.organizationId)))
+      .limit(1);
+
     await recordDeliveryAttempt(db, context.principals.courier, {
       stopId: delivery.stopId,
       outcome: "delivered",
       deliveredGarmentIds: (garmentIds.rows as unknown as Array<{ id: string }>).map(row => row.id),
-      recipientProof: { method: "demo_confirm" },
+      recipientProof: { pin: orderRow?.handoffCode ?? "000000" },
       key: key("attempt"),
     });
 
